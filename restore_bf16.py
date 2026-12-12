@@ -33,7 +33,8 @@ import sys
 import time
 
 SUPPORTED_FORMATS = ("int8_tensorwise", "w6a8_int8")   # ctq's INT8 (with or without ConvRot); 6-bit weights, 8-bit activations
-DROPPED_SUFFIXES = (".comfy_attention.config",)       # ComfyUI runtime hints of a quantized model, not weights
+UNSUPPORTED_NAMES = {"convrot_w4a4": "INT4 W4A4 (convrot_w4a4, kein Rueckweg moeglich)"}   # friendlier names for the error text
+DROPPED_SUFFIXES = (".comfy_attention.config",)      # ComfyUI runtime hints of a quantized model, not weights
 QUANT_META_KEY = "_quantization_metadata"
 OUTPUT_DTYPES = {"bf16": ("BF16", 2, "bfloat16"), "fp16": ("F16", 2, "float16"), "fp32": ("F32", 4, "float32")}
 ST_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "F8_E5M2": 1, "F8_E4M3": 1, "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
@@ -157,7 +158,14 @@ def scan(path):
     for name, desc, marker_key in descriptions:
         fmt = str(desc.get("format"))
         if fmt not in SUPPORTED_FORMATS:
-            unsupported[fmt] = unsupported.get(fmt, 0) + 1
+            label = UNSUPPORTED_NAMES.get(fmt, fmt)
+            unsupported[label] = unsupported.get(label, 0) + 1
+            # Its scales sit under the same names as ours (INT4 uses .weight_scale) and must not be
+            # reported a second time as "scales without a marker".
+            for bases, index, claimed in ((int8_bases, int8_index, claimed_int8), (w6_bases, w6_index, claimed_w6)):
+                other = _find_weight_base(name, bases, index)
+                if other is not None:
+                    claimed.add(other)
             continue
         if fmt == "int8_tensorwise":
             base = _find_weight_base(name, int8_bases, int8_index)

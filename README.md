@@ -69,10 +69,23 @@ machine.
   weights; its quantized file has to be made from a single `.safetensors`
   (the project's `comfyui/export.py` merges the downloaded shards). Available
   both as quick-select chips and in the dropdown — 28 presets in total.
-- **Six quantization formats**: INT8 ConvRot, INT8 Tensor-wise, INT8
-  Block-wise, FP8, NVFP4 and MXFP8, with format-specific fields (ConvRot
-  group size, block size) and inline documentation sourced from ctq's own
-  `--help` output.
+- **Eight quantization formats**: INT8 ConvRot, INT8 Tensor-wise, INT8
+  Block-wise, FP8, INT6 W6A8, NVFP4, MXFP8 and INT4 W4A4, with
+  format-specific fields (ConvRot group size, block size) and inline
+  documentation sourced from ctq's own `--help` output. INT6 W6A8 and INT4
+  are not verified by us in ComfyUI images yet (ComfyUI reads both natively).
+  For FP8, INT6 and INT4 there is an optional **learned rounding** switch
+  (drops ctq's `--simple`: much slower, more accurate at low bit widths).
+- **Advanced ctq options**: the data type of the unquantized weights
+  (`--output-dtype`, bf16 or fp16) and `--fallback`, which quantizes the
+  layers that layer protection would leave in bf16 in a second format
+  (for example INT8 inside an INT4 model) instead.
+- **Safety nets before a job starts**: an existing output file has to be
+  confirmed before ctq overwrites it, a too-small target drive is reported
+  from the estimated size, and the System check warns when the optimizer
+  package `prodigy-plus-schedule-free` is older than 2.0 (ctq's learned
+  rounding — INT8 Block-wise, NVFP4, MXFP8 — crashes with it) and updates it
+  on request.
 - **Automatic `.comfy_quant` marker fix** after INT8 ConvRot/Tensor-wise
   runs, so the output loads in ComfyUI without the `unet unexpected`
   warning.
@@ -100,9 +113,9 @@ machine.
   (`comfy_attention.config`) that quantized ComfyUI models carry are dropped,
   because they are no weights and would trip up merge tools. The rounding of
   the quantization cannot be undone: about 0.9 % deviation from the original
-  weights for INT8, about 2–3 % for INT6. Other quantization formats (4-bit
-  W4A8, FP8, NVFP4, MXFP8, block-wise INT8) are refused with a clear message
-  for now.
+  weights for INT8, about 2–3 % for INT6. Other quantization formats (INT4
+  W4A4, 4-bit W4A8, FP8, NVFP4, MXFP8, block-wise INT8) are refused with a
+  clear message for now.
 - **Persistent, per-job logs.** Every run's full command and output is
   saved to `logs/` and stays there across server restarts, browsable from
   the UI.

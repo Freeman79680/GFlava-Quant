@@ -206,6 +206,10 @@
         <input type="number" id="blockSize" value="128" step="1" min="1" class="narrow">
         <details class="more"><summary data-i18n="moreLabel"></summary><div class="hint" data-i18n="blockSizeHint"></div></details>
       </div>
+      <div class="field" id="learnedRow" hidden>
+        <label class="check-toggle"><input type="checkbox" id="learnedMode"><span data-i18n="learnedLabel"></span></label>
+        <details class="more"><summary data-i18n="moreLabel"></summary><div class="hint" data-i18n="learnedHint"></div></details>
+      </div>
     </div>
     <details class="explain glossary">
       <summary data-i18n="glossarySummary"></summary>
@@ -265,6 +269,27 @@
           <option value="off" data-i18n="lowMemoryOff"></option>
         </select>
         <details class="more"><summary data-i18n="moreLabel"></summary><div class="hint" data-i18n="lowMemoryHint"></div></details>
+      </div>
+      <div class="field">
+        <label for="outputDtype" data-i18n="outputDtypeLabel"></label>
+        <select id="outputDtype">
+          <option value="bf16" data-i18n="outputDtypeBf16"></option>
+          <option value="fp16" data-i18n="outputDtypeFp16"></option>
+        </select>
+        <details class="more"><summary data-i18n="moreLabel"></summary><div class="hint" data-i18n="outputDtypeHint"></div></details>
+      </div>
+      <div class="field">
+        <label for="fallbackType" data-i18n="fallbackLabel"></label>
+        <select id="fallbackType">
+          <option value="" data-i18n="fallbackNone"></option>
+          <option value="int8">INT8</option>
+          <option value="fp8">FP8</option>
+          <option value="w6a8">INT6 W6A8</option>
+          <option value="int4">INT4 W4A4</option>
+          <option value="nvfp4">NVFP4</option>
+          <option value="mxfp8">MXFP8</option>
+        </select>
+        <details class="more"><summary data-i18n="moreLabel"></summary><div class="hint" data-i18n="fallbackHint"></div></details>
       </div>
       <div class="field">
         <label for="extraArgs" data-i18n="extraArgsLabel"></label>

@@ -75,7 +75,7 @@ app = Flask(__name__, static_folder=None)
 # with a hint.
 # ---------------------------------------------------------------------------
 
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 SCRIPT_DIR = Path(__file__).resolve().parent
 LOG_DIR = SCRIPT_DIR / "logs"
 LOG_DIR.mkdir(exist_ok=True)
@@ -197,6 +197,7 @@ FORMAT_PRESETS = {
         "needs_groupsize": True,
         "marker_fix": True,
         "verified": True,
+        "bits": 8,
     },
     "int8_tensorwise": {
         "label": "INT8 Tensor-Wise (ohne ConvRot)",
@@ -210,6 +211,7 @@ FORMAT_PRESETS = {
         "needs_groupsize": False,
         "marker_fix": True,
         "verified": False,
+        "bits": 8,
     },
     "int8_block": {
         "label": "INT8 Block-Wise (gelernte Rundung, langsamer)",
@@ -227,6 +229,7 @@ FORMAT_PRESETS = {
         "needs_blocksize": True,
         "marker_fix": False,
         "verified": False,
+        "bits": 8.25,
     },
     "fp8": {
         "label": "FP8 (Standard-Format, Ada/Hopper+)",
@@ -239,6 +242,8 @@ FORMAT_PRESETS = {
         "needs_groupsize": False,
         "marker_fix": False,
         "verified": False,
+        "learned_ok": True,       # without --simple ctq optimizes the rounding (better, much slower)
+        "bits": 8,
     },
     "nvfp4": {
         "label": "NVFP4 (4-Bit, Blackwell, braucht comfy-kitchen)",
@@ -253,6 +258,7 @@ FORMAT_PRESETS = {
         "needs_groupsize": False,
         "marker_fix": False,
         "verified": False,
+        "bits": 4.5,
     },
     "mxfp8": {
         "label": "MXFP8 (Blackwell)",
@@ -265,8 +271,47 @@ FORMAT_PRESETS = {
         "needs_groupsize": False,
         "marker_fix": False,
         "verified": False,
+        "bits": 8.25,
+    },
+    "w6a8": {
+        "label": "INT6 W6A8 (6-Bit-Gewichte, ConvRot)",
+        "label_en": "INT6 W6A8 (6-bit weights, ConvRot)",
+        "description": "6-Bit-Gewichte mit Hadamard-Rotation (ConvRot), gerechnet wird mit INT8-Aktivierung. "
+                        "Etwa 40 % der Originalgroesse, also kleiner als INT8 bei ordentlicher Qualitaet. "
+                        "ComfyUI liest das Format nativ (w6a8_int8). Zurueck nach bf16 geht es mit dem "
+                        "Werkzeug 'Zurueck nach bf16'.",
+        "description_en": "6-bit weights with Hadamard rotation (ConvRot), computed with INT8 activations. "
+                           "About 40% of the original size, so smaller than INT8 at decent quality. ComfyUI "
+                           "reads the format natively (w6a8_int8). Back to bf16 works with the 'Back to bf16' "
+                           "tool.",
+        "flags": ["--w6a8", "--simple"],
+        "needs_groupsize": False,
+        "marker_fix": False,
+        "verified": False,
+        "learned_ok": True,       # without --simple ctq optimizes the rounding (better, much slower)
+        "bits": 6.5,
+    },
+    "int4": {
+        "label": "INT4 W4A4 (4-Bit, ConvRot, experimentell)",
+        "label_en": "INT4 W4A4 (4-bit, ConvRot, experimental)",
+        "description": "4-Bit-Gewichte und 4-Bit-Aktivierung mit Hadamard-Rotation (ConvRot). Nur etwa "
+                        "ein Viertel der Originalgroesse, dafuer deutlich mehr Qualitaetsverlust. "
+                        "Experimentell: Zurueck nach bf16 ist fuer dieses Format nicht moeglich.",
+        "description_en": "4-bit weights and 4-bit activations with Hadamard rotation (ConvRot). Only about "
+                           "a quarter of the original size, but considerably more quality loss. "
+                           "Experimental: Back to bf16 is not possible for this format.",
+        "flags": ["--int4", "--simple"],
+        "needs_groupsize": False,
+        "marker_fix": False,
+        "verified": False,
+        "learned_ok": True,
+        "bits": 4.25,
     },
 }
+
+# Options of ctq that we pass on in the "Advanced" area.
+OUTPUT_DTYPES = {"bf16": None, "fp16": "float16"}   # None = ctq's default (bfloat16), no flag needed
+FALLBACK_TYPES = ("fp8", "int8", "mxfp8", "nvfp4", "int4", "w6a8")
 
 # Layer exclusion presets. "regex" = custom value for --exclude-layers
 # (with "verified": true we tested it end-to-end ourselves, otherwise it is a
@@ -846,12 +891,20 @@ def resolve_low_memory_flag(mode, input_path, log):
 
 
 def build_ctq_command(program, input_path, output_path, format_key, exclude_arg,
-                      extra_builtin_flag, convrot_groupsize, block_size, extra_args, low_memory):
+                      extra_builtin_flag, convrot_groupsize, block_size, extra_args, low_memory,
+                      options=None):
     """Builds the ctq argument list. Used by the real run AND by the
-    command preview so that both are guaranteed to be identical."""
+    command preview so that both are guaranteed to be identical.
+
+    options (all optional): learned (bool) = optimize the rounding instead of --simple (only for formats
+    with learned_ok), output_dtype ("bf16"/"fp16"), fallback (ctq type for the protected layers)."""
+    options = options or {}
     fmt = FORMAT_PRESETS[format_key]
     cmd = [program, "-i", input_path, "-o", output_path]
-    cmd += list(fmt["flags"])
+    flags = list(fmt["flags"])
+    if options.get("learned") and fmt.get("learned_ok"):
+        flags = [f for f in flags if f != "--simple"]
+    cmd += flags
     if fmt.get("needs_groupsize"):
         cmd += ["--convrot-group-size", str(convrot_groupsize)]
     if fmt.get("needs_blocksize"):
@@ -863,9 +916,62 @@ def build_ctq_command(program, input_path, output_path, format_key, exclude_arg,
         cmd += ["--exclude-layers", exclude_arg]
     if extra_builtin_flag:
         cmd += [extra_builtin_flag]
+    if OUTPUT_DTYPES.get(options.get("output_dtype")):
+        cmd += ["--output-dtype", OUTPUT_DTYPES[options["output_dtype"]]]
+    if options.get("fallback") in FALLBACK_TYPES:
+        cmd += ["--fallback", options["fallback"]]
+        # --simple does not cover the fallback layers: without this ctq optimizes their rounding (slow).
+        if "--simple" in flags:
+            cmd += ["--fallback-simple"]
     if extra_args:
         cmd += extra_args.split()
     return cmd
+
+
+def _human_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+        n /= 1024
+
+
+def estimate_output_bytes(input_path, format_key):
+    """Rough size of the quantized file: everything that ctq can quantize (2-D 16/32-bit weights) shrinks to
+    the format's bits per weight. Protected layers stay larger, so the real file is a bit bigger. None if the
+    file cannot be read."""
+    try:
+        analysis = analyze_safetensors_header(read_safetensors_header(input_path))
+        size = os.path.getsize(input_path)
+    except Exception:
+        return None
+    bits = FORMAT_PRESETS[format_key].get("bits", 8)
+    return max(0, int(size - analysis["bytes_16bit_2d"] * (1 - bits / 16) - analysis["bytes_32bit_2d"] * (1 - bits / 32)))
+
+
+def free_space_problem(output_path, needed_bytes):
+    """German error text when the drive of the output file has less than needed_bytes free, else None."""
+    if not needed_bytes:
+        return None
+    folder = os.path.dirname(os.path.abspath(output_path))
+    while folder and not os.path.isdir(folder) and os.path.dirname(folder) != folder:
+        folder = os.path.dirname(folder)
+    try:
+        free = shutil.disk_usage(folder).free
+    except OSError:
+        return None
+    if free >= needed_bytes:
+        return None
+    return (f"Zu wenig freier Speicherplatz am Ziel ({folder}): mindestens {_human_size(needed_bytes)} werden "
+            f"gebraucht, frei sind {_human_size(free)}.")
+
+
+def quantize_space_problem(input_path, output_path, format_key):
+    """Free-space check for a quantization job. The marker fix rewrites the finished file once, so while it
+    runs the file exists twice."""
+    est = estimate_output_bytes(input_path, format_key)
+    if est is None:
+        return None
+    return free_space_problem(output_path, est * (2 if FORMAT_PRESETS[format_key].get("marker_fix") else 1))
 
 
 RESTORE_FORMAT_KEY = "restore_bf16"   # job "format" of the Back-to-bf16 tool (not a quantization format)
@@ -886,7 +992,7 @@ def _quiet_env(env):
 
 
 def run_job(job_id, input_path, output_path, format_key, exclude_arg, extra_builtin_flag,
-            convrot_groupsize, block_size, extra_args, low_memory_mode):
+            convrot_groupsize, block_size, extra_args, low_memory_mode, options=None):
     """Runs one queued job. Normally that is a ctq quantization; with format_key RESTORE_FORMAT_KEY it
     is the Back-to-bf16 conversion instead (its settings, {"dtype", "device"}, then come in extra_args)."""
     is_restore = format_key == RESTORE_FORMAT_KEY
@@ -954,10 +1060,16 @@ def run_job(job_id, input_path, output_path, format_key, exclude_arg, extra_buil
                 return
 
             fmt = FORMAT_PRESETS[format_key]
+            # Jobs ahead in the queue may have filled the drive since this one was queued.
+            problem = quantize_space_problem(input_path, output_path, format_key)
+            if problem:
+                log("FEHLER: " + problem)
+                set_status("error", error=problem)
+                return
             low_memory = resolve_low_memory_flag(low_memory_mode, input_path, log)
             cmd = build_ctq_command(CTQ_EXE, input_path, output_path, format_key, exclude_arg,
                                     extra_builtin_flag, convrot_groupsize, block_size, extra_args,
-                                    low_memory)
+                                    low_memory, options)
 
         log("Befehl: " + " ".join(cmd))
         set_status("running", progress=0, started_at=time.time())
@@ -998,13 +1110,27 @@ def run_job(job_id, input_path, output_path, format_key, exclude_arg, extra_buil
         if ret != 0:
             program = "Die Umwandlung" if is_restore else "ctq"
             log(f"FEHLER: {program} wurde mit Fehlercode {ret} beendet.")
-            set_status("error", error=f"{program} wurde mit Fehlercode {ret} beendet -- siehe Log oben.")
+            error = f"{program} wurde mit Fehlercode {ret} beendet -- siehe Log oben."
+            with JOBS_LOCK:
+                tail = "\n".join(JOBS[job_id]["log"][-40:])
+            if "use_schedulefree" in tail:
+                # ctq's learned rounding needs prodigy-plus-schedule-free 2.0 or newer (pip does not upgrade it by itself).
+                hint = ("Das Optimierer-Paket prodigy-plus-schedule-free ist zu alt fuer ctq. Aktualisiere es unter "
+                        "Einstellungen > Aktualisierungen (oder: pip install -U prodigy-plus-schedule-free).")
+                log("HINWEIS: " + hint)
+                error = hint
+            set_status("error", error=error)
             return
 
         if fmt.get("marker_fix"):
             log("--- Bereinige Quantisierungs-Marker ---")
             fix_markers(output_path, log)
 
+        try:
+            before, after = os.path.getsize(input_path), os.path.getsize(output_path)
+            log(f"Ergebnis: {_human_size(before)} -> {_human_size(after)} ({after / before * 100:.0f} % der Eingabe)")
+        except (OSError, ZeroDivisionError):
+            pass
         log("--- Fertig ---")
         set_status("done", progress=100, output_path=output_path)
     except Exception as e:
@@ -1083,7 +1209,7 @@ def api_config():
             k: {
                 "label": v["label"], "label_en": v.get("label_en", v["label"]),
                 "description": v["description"], "description_en": v.get("description_en", v["description"]),
-                "verified": v["verified"],
+                "verified": v["verified"], "bits": v.get("bits", 8), "learned_ok": bool(v.get("learned_ok")),
             }
             for k, v in FORMAT_PRESETS.items()
         },
@@ -1145,6 +1271,13 @@ def parse_quantize_request(data, strict=True):
     if low_memory_mode not in ("auto", "on", "off"):
         return None, ("low_memory_mode muss 'auto', 'on' oder 'off' sein.", 400)
 
+    output_dtype = data.get("output_dtype") or "bf16"
+    if output_dtype not in OUTPUT_DTYPES:
+        return None, ("Ausgabe-Datentyp muss bf16 oder fp16 sein.", 400)
+    fallback = data.get("fallback") or ""
+    if fallback and fallback not in FALLBACK_TYPES:
+        return None, ("Unbekanntes Format fuer geschuetzte Schichten (Fallback).", 400)
+
     input_exists = bool(input_path) and os.path.isfile(input_path)
     if strict:
         if not input_path or not input_exists:
@@ -1201,6 +1334,8 @@ def parse_quantize_request(data, strict=True):
         "format_key": format_key, "exclude_arg": exclude_arg, "extra_builtin_flag": extra_builtin_flag,
         "convrot_groupsize": convrot_groupsize, "block_size": block_size,
         "extra_args": extra_args, "low_memory_mode": low_memory_mode,
+        "options": {"learned": bool(data.get("learned")) and bool(FORMAT_PRESETS[format_key].get("learned_ok")),
+                    "output_dtype": output_dtype, "fallback": fallback},
     }, None
 
 
@@ -1258,6 +1393,13 @@ def api_quantize():
     if err:
         return jsonify({"error": err[0]}), err[1]
 
+    # ctq overwrites an existing file without asking -- so the page has to confirm that first.
+    if os.path.exists(p["output_path"]) and not data.get("overwrite"):
+        return jsonify({"error": f"Die Ausgabedatei gibt es schon: {p['output_path']}", "exists": True}), 409
+    problem = quantize_space_problem(p["input_path"], p["output_path"], p["format_key"])
+    if problem:
+        return jsonify({"error": problem}), 400
+
     job_id = str(uuid.uuid4())
     job = {
         "status": "queued", "log": [], "progress": 0,
@@ -1266,7 +1408,7 @@ def api_quantize():
         "created_at": time.time(),
         "params": (p["input_path"], p["output_path"], p["format_key"], p["exclude_arg"],
                    p["extra_builtin_flag"], p["convrot_groupsize"], p["block_size"],
-                   p["extra_args"], p["low_memory_mode"]),
+                   p["extra_args"], p["low_memory_mode"], p["options"]),
     }
     return _enqueue_job(job_id, job)
 
@@ -1297,10 +1439,11 @@ def _enqueue_job(job_id, job):
 
 
 def suggest_restore_output(input_path, dtype="bf16"):
-    """Output name next to the input: 'x_int8_convrot.safetensors' -> 'x_bf16.safetensors', otherwise '_bf16' is appended."""
+    """Output name next to the input: 'x_int8_convrot.safetensors' / 'x_w6a8.safetensors' / 'x INT6-W6A8 v2' ->
+    'x_bf16.safetensors', otherwise '_bf16' is appended."""
     p = Path(input_path)
     stem = p.stem
-    new = re.sub(r"(?i)(?<![A-Za-z0-9])int8(?:[_-]?convrot)?(?![A-Za-z0-9])", dtype, stem, count=1)
+    new = re.sub(r"(?i)(?<![A-Za-z0-9])(?:int6[_-]?w6a8|w6a8|int8(?:[_-]?convrot)?)(?![A-Za-z0-9])", dtype, stem, count=1)
     if new == stem:
         new = f"{stem}_{dtype}"
     return str(p.with_name(new + ".safetensors"))
@@ -1375,6 +1518,9 @@ def api_restore():
                                  "Unterstuetzt sind INT8 (mit und ohne ConvRot) und INT6 (W6A8)."}), 400
     if not info["layers"]:
         return jsonify({"error": "In der Datei wurden keine quantisierten Schichten gefunden."}), 400
+    problem = free_space_problem(output_path, info["output_bytes"].get(dtype))
+    if problem:
+        return jsonify({"error": problem}), 400
 
     job_id = str(uuid.uuid4())
     job = {
@@ -1407,9 +1553,10 @@ def api_preview():
         low_memory = False  # "automatic" cannot be decided without a file
     cmd = build_ctq_command("ctq", p["input_path"], p["output_path"], p["format_key"], p["exclude_arg"],
                             p["extra_builtin_flag"], p["convrot_groupsize"], p["block_size"],
-                            p["extra_args"], low_memory)
+                            p["extra_args"], low_memory, p["options"])
     return jsonify({
         "program": "ctq", "args": cmd[1:], "input_missing": not p["input_exists"],
+        "output_exists": os.path.exists(p["output_path"]),
         "low_memory_pending": mode == "auto" and not p["input_exists"],
     })
 
@@ -1552,11 +1699,16 @@ def clean_preset_settings(s):
         block = int(s.get("block_size") or 128)
     except (TypeError, ValueError):
         return None, "Gruppen- und Blockgroesse muessen Zahlen sein."
+    dtype = s.get("output_dtype") or "bf16"
+    fallback = s.get("fallback") or ""
+    if dtype not in OUTPUT_DTYPES or (fallback and fallback not in FALLBACK_TYPES):
+        return None, "Ungueltiger Ausgabe-Datentyp oder Fallback."
     return {
         "format": fmt, "exclude_preset": ex, "low_memory_mode": mem,
         "convrot_groupsize": group, "block_size": block,
         "custom_regex": str(s.get("custom_regex") or "")[:2000],
         "extra_args": str(s.get("extra_args") or "")[:2000],
+        "learned": bool(s.get("learned")), "output_dtype": dtype, "fallback": fallback,
     }, None
 
 
@@ -1832,6 +1984,44 @@ def check_ctq_status():
             "detail_en": f"Version {installed} installed, {latest} available."}
 
 
+PRODIGY_PACKAGE = "prodigy-plus-schedule-free"
+PRODIGY_MIN_VERSION = (2, 0, 0)    # ctq's learned rounding passes use_schedulefree=..., which older versions do not know
+
+
+def _installed_version(package):
+    """Version string of an installed package without importing it (importing torch-based packages is slow), or None."""
+    from importlib import metadata
+    try:
+        return metadata.version(package)
+    except metadata.PackageNotFoundError:
+        return None
+
+
+def check_prodigy_status():
+    """ctq pulls in prodigy-plus-schedule-free but pip does not upgrade an old copy. With a version before 2.0
+    every conversion with learned rounding (INT8 Block-Wise, NVFP4, MXFP8, 'learned rounding' option) crashes."""
+    base = {"id": "prodigy", "label": "Optimierer-Paket (prodigy-plus-schedule-free)",
+            "label_en": "Optimizer package (prodigy-plus-schedule-free)", "can_install": False, "can_update": False}
+    if not CTQ_EXE:
+        return {**base, "status": "unknown",
+                "detail": "Wird geprueft, sobald ctq installiert ist.", "detail_en": "Checked once ctq is installed."}
+    version = _installed_version(PRODIGY_PACKAGE)
+    if version is None:
+        return {**base, "status": "missing", "can_install": True,
+                "detail": "Nicht installiert -- ctq braucht es fuer die gelernte Rundung (INT8 Block-Wise, NVFP4, MXFP8).",
+                "detail_en": "Not installed -- ctq needs it for learned rounding (INT8 Block-Wise, NVFP4, MXFP8)."}
+    parsed = _version_tuple(version)
+    if parsed is not None and parsed < PRODIGY_MIN_VERSION:
+        need = ".".join(str(x) for x in PRODIGY_MIN_VERSION)
+        return {**base, "status": "warn", "can_update": True, "update_available": True, "latest_version": need,
+                "detail": f"Version {version} ist zu alt: ctq braucht {need} oder neuer, sonst stuerzen INT8 Block-Wise, "
+                          "NVFP4, MXFP8 und die gelernte Rundung ab.",
+                "detail_en": f"Version {version} is too old: ctq needs {need} or newer, otherwise INT8 Block-Wise, "
+                             "NVFP4, MXFP8 and learned rounding crash."}
+    return {**base, "status": "ok", "detail": f"Version {version} installiert (ausreichend).",
+            "detail_en": f"Version {version} installed (sufficient)."}
+
+
 def _int8fast_dir():
     root = (CONFIG.get("comfyui_root") or "").strip()
     if not root:
@@ -1952,8 +2142,9 @@ def api_system_check():
                  and time.time() - SYSTEM_CHECK_CACHE["checked_at"] < SYSTEM_CHECK_MAX_AGE)
         if not (use_cache and fresh):
             # The three checks wait mostly for network/subprocesses, so they run side by side.
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                futures = [pool.submit(f) for f in (check_app_update, check_ctq_status, check_int8fast_status)]
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futures = [pool.submit(f) for f in (check_app_update, check_ctq_status, check_prodigy_status,
+                                                    check_int8fast_status)]
                 SYSTEM_CHECK_CACHE["checks"] = [f.result() for f in futures]
             SYSTEM_CHECK_CACHE["checked_at"] = time.time()
         return jsonify({"checks": SYSTEM_CHECK_CACHE["checks"],
@@ -1991,6 +2182,12 @@ def api_system_check_action():
         code, out = _run_cmd(["git", "pull"], cwd=str(d), timeout=60)
         if code != 0:
             return jsonify({"error": f"git pull fehlgeschlagen: {out[-2000:]}"}), 500
+        return jsonify({"ok": True, "output": out[-2000:]})
+
+    if check_id == "prodigy" and action in ("install", "update"):
+        code, out = _run_cmd([sys.executable, "-m", "pip", "install", "-U", PRODIGY_PACKAGE], timeout=180)
+        if code != 0:
+            return jsonify({"error": f"pip install fehlgeschlagen: {out[-2000:]}"}), 500
         return jsonify({"ok": True, "output": out[-2000:]})
 
     if check_id == "ctq" and action in ("install", "update"):

@@ -278,6 +278,152 @@ class Jobs(unittest.TestCase):
                         "the child process of ctq is still running after cancel")
         self.assertFalse((self.tmp / "out_cancel.safetensors").exists(), "partial output was not removed")
 
+    def test_an_existing_output_file_needs_a_confirmation(self):
+        out = self.tmp / "exists.safetensors"
+        out.write_bytes(b"old")
+        body = {"input_path": str(self.model), "output_path": str(out), "format": "fp8",
+                "exclude_preset": "none", "low_memory_mode": "off"}
+        resp = self.client.post("/api/quantize", json=body)
+        self.assertEqual(resp.status_code, 409)
+        self.assertTrue(resp.get_json()["exists"])
+        self.assertEqual(out.read_bytes(), b"old")                       # nothing was touched
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "finish"}):
+            resp = self.client.post("/api/quantize", json=dict(body, overwrite=True))
+            self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+            job_id = resp.get_json()["job_id"]
+            final = wait_for(lambda: self.status(job_id) if self.status(job_id)["status"] in q.FINAL_STATES else None)
+        self.assertEqual(final["status"], "done", final)
+
+    def test_an_outdated_optimizer_package_is_explained(self):
+        job_id = self.start("out_sched.safetensors", "schedulefree")
+        final = wait_for(lambda: self.status(job_id) if self.status(job_id)["status"] in q.FINAL_STATES else None)
+        self.assertEqual(final["status"], "error")
+        self.assertIn("prodigy-plus-schedule-free", final["error"])
+
+    def test_a_full_drive_is_reported_before_starting(self):
+        with mock.patch.object(q, "quantize_space_problem", return_value="Zu wenig freier Speicherplatz am Ziel"):
+            resp = self.client.post("/api/quantize", json={
+                "input_path": str(self.model), "output_path": str(self.tmp / "full.safetensors"), "format": "fp8",
+                "exclude_preset": "none", "low_memory_mode": "off"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("Zu wenig freier Speicherplatz", resp.get_json()["error"])
+
+
+def write_bf16_model(path, rows=64, cols=64):
+    """A real safetensors file with one 2-D bf16 weight (rows*cols*2 bytes) -- enough for the header analysis."""
+    import json
+    import struct
+    size = rows * cols * 2
+    header = json.dumps({"w.weight": {"dtype": "BF16", "shape": [rows, cols], "data_offsets": [0, size]}}).encode()
+    Path(path).write_bytes(struct.pack("<Q", len(header)) + header + b"\0" * size)
+    return size
+
+
+class NewFormatsAndOptions(unittest.TestCase):
+    def cmd(self, fmt, **options):
+        return q.build_ctq_command("ctq", "in.safetensors", "out.safetensors", fmt, None, None, 256, 128, "", False, options)
+
+    def test_w6a8_and_int4_use_ctqs_own_flags(self):
+        self.assertEqual(self.cmd("w6a8")[5:8], ["--w6a8", "--simple", "--comfy_quant"])
+        self.assertEqual(self.cmd("int4")[5:8], ["--int4", "--simple", "--comfy_quant"])
+        self.assertFalse(q.FORMAT_PRESETS["w6a8"]["marker_fix"] or q.FORMAT_PRESETS["int4"]["marker_fix"])
+
+    def test_every_format_has_a_bits_value_for_the_size_estimate(self):
+        for key, fmt in q.FORMAT_PRESETS.items():
+            self.assertIn("bits", fmt, key)
+        self.assertLess(q.FORMAT_PRESETS["int4"]["bits"], q.FORMAT_PRESETS["w6a8"]["bits"])
+        self.assertLess(q.FORMAT_PRESETS["w6a8"]["bits"], q.FORMAT_PRESETS["int8_convrot"]["bits"])
+
+    def test_learned_rounding_only_drops_simple_where_it_is_offered(self):
+        self.assertNotIn("--simple", self.cmd("w6a8", learned=True))
+        self.assertNotIn("--simple", self.cmd("int4", learned=True))
+        self.assertNotIn("--simple", self.cmd("fp8", learned=True))
+        self.assertIn("--simple", self.cmd("int8_convrot", learned=True))     # not offered there: unchanged
+        self.assertIn("--simple", self.cmd("w6a8", learned=False))
+
+    def test_output_dtype_and_fallback_flags(self):
+        base = self.cmd("w6a8")
+        self.assertNotIn("--output-dtype", base)                              # bf16 is ctq's default
+        self.assertNotIn("--fallback", base)
+        c = self.cmd("w6a8", output_dtype="fp16", fallback="int8")
+        self.assertEqual(c[c.index("--output-dtype") + 1], "float16")         # ctq wants the long name
+        self.assertEqual(c[c.index("--fallback") + 1], "int8")
+        self.assertNotIn("--fallback", self.cmd("w6a8", fallback="rubbish"))
+        # --simple does not reach the fallback layers; only with learned rounding they are optimized too
+        self.assertIn("--fallback-simple", c)
+        self.assertNotIn("--fallback-simple", self.cmd("w6a8", fallback="int8", learned=True))
+
+    def test_request_values_are_checked(self):
+        ok = {"input_path": "", "format": "w6a8", "learned": True, "output_dtype": "fp16", "fallback": "int8"}
+        p, err = q.parse_quantize_request(ok, strict=False)
+        self.assertIsNone(err)
+        self.assertEqual(p["options"], {"learned": True, "output_dtype": "fp16", "fallback": "int8"})
+        self.assertEqual(q.parse_quantize_request(dict(ok, output_dtype="fp64"), strict=False)[1][1], 400)
+        self.assertEqual(q.parse_quantize_request(dict(ok, fallback="zip"), strict=False)[1][1], 400)
+        p, _ = q.parse_quantize_request(dict(ok, format="int8_convrot"), strict=False)
+        self.assertFalse(p["options"]["learned"])                              # learned rounding is not offered for it
+
+    def test_presets_keep_the_new_settings_and_old_presets_still_load(self):
+        s, err = q.clean_preset_settings({"format": "int4", "learned": True, "output_dtype": "fp16", "fallback": "int8"})
+        self.assertIsNone(err)
+        self.assertEqual((s["learned"], s["output_dtype"], s["fallback"]), (True, "fp16", "int8"))
+        s, err = q.clean_preset_settings({"format": "int8_convrot"})            # saved by an older version
+        self.assertIsNone(err)
+        self.assertEqual((s["learned"], s["output_dtype"], s["fallback"]), (False, "bf16", ""))
+        self.assertIsNotNone(q.clean_preset_settings({"format": "int4", "fallback": "zip"})[1])
+
+    def test_config_gives_the_page_bits_and_learned_flags(self):
+        formats = q.app.test_client().get("/api/config").get_json()["formats"]
+        self.assertEqual((formats["w6a8"]["bits"], formats["w6a8"]["learned_ok"]), (6.5, True))
+        self.assertFalse(formats["int8_convrot"]["learned_ok"])
+
+
+class FreeSpace(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.model = self.tmp / "m.safetensors"
+        self.size = write_bf16_model(self.model)
+
+    def test_estimate_follows_the_bits_of_the_format(self):
+        header = len(self.model.read_bytes()) - self.size
+        self.assertEqual(q.estimate_output_bytes(str(self.model), "int8_convrot"), header + self.size // 2)
+        self.assertEqual(q.estimate_output_bytes(str(self.model), "int4"), header + int(self.size * 4.25 / 16))
+        self.assertIsNone(q.estimate_output_bytes(str(self.tmp / "missing.safetensors"), "fp8"))
+
+    def test_problem_text_only_when_the_drive_is_too_small(self):
+        from collections import namedtuple
+        usage = namedtuple("Usage", "total used free")(100, 90, 10)
+        with mock.patch("shutil.disk_usage", return_value=usage):
+            self.assertIn("Zu wenig freier Speicherplatz", q.free_space_problem(str(self.tmp / "o.safetensors"), 1000))
+            self.assertIsNone(q.free_space_problem(str(self.tmp / "o.safetensors"), 5))
+        self.assertIsNone(q.free_space_problem(str(self.tmp / "o.safetensors"), None))
+
+    def test_marker_fix_formats_need_the_space_twice(self):
+        seen = []
+        with mock.patch.object(q, "free_space_problem", side_effect=lambda out, needed: seen.append(needed)):
+            q.quantize_space_problem(str(self.model), str(self.tmp / "o.safetensors"), "int8_convrot")
+            q.quantize_space_problem(str(self.model), str(self.tmp / "o.safetensors"), "w6a8")
+        self.assertEqual(seen[0], 2 * q.estimate_output_bytes(str(self.model), "int8_convrot"))
+        self.assertEqual(seen[1], q.estimate_output_bytes(str(self.model), "w6a8"))
+
+
+class OptimizerPackageCheck(unittest.TestCase):
+    def check(self, version, ctq="ctq"):
+        with mock.patch.object(q, "CTQ_EXE", ctq), mock.patch.object(q, "_installed_version", return_value=version):
+            return q.check_prodigy_status()
+
+    def test_old_version_is_reported_with_an_update_button(self):
+        r = self.check("1.9.2")
+        self.assertEqual((r["status"], r["can_update"], r["update_available"]), ("warn", True, True))
+        self.assertIn("2.0.0", r["detail"])
+
+    def test_current_missing_and_no_ctq(self):
+        self.assertEqual(self.check("2.0.1")["status"], "ok")
+        self.assertEqual(self.check("2.0.0")["status"], "ok")
+        self.assertEqual(self.check(None)["status"], "missing")
+        self.assertEqual(self.check("1.9.2", ctq=None)["status"], "unknown")
+
 
 class Startup(unittest.TestCase):
     """The start must stay fast and quiet (see _ctq_installed and _quiet_env)."""

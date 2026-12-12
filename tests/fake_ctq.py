@@ -3,6 +3,7 @@
 FAKE_MODE=finish   print progress lines, write the output file and exit 0
 FAKE_MODE=hang     write a partial output file, start a child process, print progress and wait
                    (used to test that "Cancel" ends the process together with its child)
+FAKE_MODE=schedulefree  crash like ctq does with an old prodigy-plus-schedule-free package
 FAKE_PID_FILE      the child's PID is written here, so the test can check that it is gone
 """
 import os
@@ -23,6 +24,10 @@ if mode == "hang":
         f.write(str(child.pid))
     print("(1/10) Processing (INT8): fake.weight", flush=True)
     time.sleep(120)
+elif mode == "schedulefree":
+    print("(1/2) Processing (NVFP4): fake1.weight", flush=True)
+    print("TypeError: ProdigyPlusScheduleFree.__init__() got an unexpected keyword argument 'use_schedulefree'", flush=True)
+    sys.exit(1)
 else:
     for i in (1, 2):
         print(f"({i}/2) Processing (INT8): fake{i}.weight", flush=True)

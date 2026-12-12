@@ -309,11 +309,11 @@ function renderCtqStatus() {
 /* =====================================================================
    Format (step 2) and size estimate
    ===================================================================== */
-// Effective bits per weight including the scale overhead. Only an approximation: the size estimate is derived from it.
-const FORMAT_BITS = { int8_convrot: 8, int8_tensorwise: 8, int8_block: 8.25, fp8: 8, nvfp4: 4.5, mxfp8: 8.25 };
 // Fixed order of the cards (Flask returns JSON keys sorted alphabetically).
-const FORMAT_ORDER = ['int8_convrot', 'int8_tensorwise', 'int8_block', 'fp8', 'nvfp4', 'mxfp8'];
-const bitsOf = (key) => FORMAT_BITS[key] || 8;
+const FORMAT_ORDER = ['int8_convrot', 'int8_tensorwise', 'int8_block', 'fp8', 'w6a8', 'nvfp4', 'mxfp8', 'int4'];
+// Effective bits per weight including the scale overhead (from the server, which uses the same table for its
+// free-space check). Only an approximation: the size estimate is derived from it.
+const bitsOf = (key) => (FORMATS[key] && FORMATS[key].bits) || 8;
 const pctOf = (key) => Math.round(bitsOf(key) / 16 * 100);
 
 function fmtText(key) {
@@ -351,6 +351,7 @@ function renderFormatDetail() {
   $('formatHint').innerHTML = badge + ' ' + (f.verified ? t('formatVerifiedText') : t('formatUnverifiedText'));
   $('groupsizeRow').hidden = key !== 'int8_convrot';
   $('blockSizeRow').hidden = key !== 'int8_block';
+  $('learnedRow').hidden = !f.learned_ok;
 }
 
 function renderGlossary() {
@@ -691,6 +692,7 @@ function getSettingsSnapshot() {
     format: S.format, exclude_preset: S.exclude, low_memory_mode: $('lowMemoryMode').value,
     convrot_groupsize: Number($('convrotGroupsizeVal').value) || 256, block_size: Number($('blockSize').value) || 128,
     custom_regex: $('customRegex').value, extra_args: $('extraArgs').value,
+    learned: $('learnedMode').checked, output_dtype: $('outputDtype').value, fallback: $('fallbackType').value,
   };
 }
 function applySettingsSnapshot(s) {
@@ -701,10 +703,16 @@ function applySettingsSnapshot(s) {
   $('blockSize').value = s.block_size || 128;
   $('customRegex').value = s.custom_regex || '';
   $('extraArgs').value = s.extra_args || '';
+  $('learnedMode').checked = !!s.learned;
+  $('outputDtype').value = s.output_dtype || 'bf16';
+  $('fallbackType').value = s.fallback || '';
   START_ERROR = '';
   renderFormatCards(); renderFormatDetail(); renderGroupsizeSeg(); renderChips(); updateExcludeHint(); onSettingsChanged();
 }
-const sameSnapshot = (a, b) => ['format', 'exclude_preset', 'low_memory_mode', 'convrot_groupsize', 'block_size', 'custom_regex', 'extra_args'].every((k) => String(a[k] ?? '') === String(b[k] ?? ''));
+// Older saved presets have no learned/output_dtype/fallback: they count as the defaults.
+const SNAPSHOT_DEFAULTS = { learned: false, output_dtype: 'bf16', fallback: '' };
+const sameSnapshot = (a, b) => ['format', 'exclude_preset', 'low_memory_mode', 'convrot_groupsize', 'block_size', 'custom_regex', 'extra_args', 'learned', 'output_dtype', 'fallback']
+  .every((k) => String(a[k] ?? SNAPSHOT_DEFAULTS[k] ?? '') === String(b[k] ?? SNAPSHOT_DEFAULTS[k] ?? ''));
 
 function presetMsg(text, ok) {
   const el = $('presetMsg');
@@ -765,6 +773,7 @@ function shellQuote(x) {
     input_path: inputPathValue(), output_path: outputPathValue(), format: s.format, exclude_preset: s.exclude_preset,
     custom_regex: s.custom_regex, convrot_groupsize: s.convrot_groupsize, block_size: s.block_size,
     low_memory_mode: s.low_memory_mode, extra_args: s.extra_args,
+    learned: s.learned, output_dtype: s.output_dtype, fallback: s.fallback,
   };
 }
 function schedulePreview() {
@@ -782,6 +791,7 @@ async function refreshPreview() {
     const notes = [];
     if (data.input_missing) notes.push(t('previewNeedModel'));
     if (data.low_memory_pending) notes.push(t('previewLowAuto'));
+    if (data.output_exists) notes.push(t('previewOutputExists'));
     $('previewNote').textContent = notes.join(' ');
   } catch (e) { if (seq === previewSeq) $('previewNote').textContent = t('previewError') + e.message; }
 }
@@ -998,7 +1008,12 @@ async function startJob() {
   if (STARTING) return;
   STARTING = true; updateActionBar();
   try {
-    const { ok, data } = await api('/api/quantize', requestBody());
+    let { ok, data } = await api('/api/quantize', requestBody());
+    // The output file exists already: ctq would overwrite it, so ask first.
+    if (!ok && data.exists) {
+      if (!confirm(t('overwriteConfirm', data.error))) return;
+      ({ ok, data } = await api('/api/quantize', Object.assign(requestBody(), { overwrite: true })));
+    }
     if (!ok) { START_ERROR = data.error || t('startFailed'); toast(t('startFailed') + START_ERROR, 6000); return; }
     START_ERROR = '';
     await refreshQueue();
@@ -1189,7 +1204,7 @@ function bindEvents() {
   modelCombo.bind();
 
   ['blockSize', 'customRegex', 'extraArgs'].forEach((id) => $(id).addEventListener('input', () => { START_ERROR = ''; onSettingsChanged(); }));
-  $('lowMemoryMode').addEventListener('change', onSettingsChanged);
+  ['lowMemoryMode', 'learnedMode', 'outputDtype', 'fallbackType'].forEach((id) => $(id).addEventListener('change', () => { START_ERROR = ''; onSettingsChanged(); }));
 
   $('presetSaveToggle').addEventListener('click', () => toggleSaveRow(true));
   $('presetSaveCancel').addEventListener('click', () => toggleSaveRow(false));

@@ -111,9 +111,21 @@ Details stehen hinter „Erweitert“ und „Mehr dazu“.
    Gruppengröße (Standard 256) laut `ctq`-Dokumentation eine **Potenz von 4**
    sein (4, 16, 64, 256, 1024). Bei `INT8 Block-Wise` gibt es ein Feld für
    die Block-Größe (Standard 128). Die anderen Formate (INT8 Tensor-Wise,
-   FP8, NVFP4, MXFP8) ruft das Tool laut ctq-eigener Dokumentation auf, sie
-   sind aber nicht von uns gegen offizielle Dateien geprüft. Ergebnis in
-   ComfyUI kontrollieren, bevor du dich darauf verlässt.
+   FP8, INT6 W6A8, NVFP4, MXFP8, INT4 W4A4) ruft das Tool laut ctq-eigener
+   Dokumentation auf, sie sind aber nicht von uns gegen offizielle Dateien
+   geprüft. Ergebnis in ComfyUI kontrollieren, bevor du dich darauf verlässt.
+   Bei FP8, INT6 und INT4 gibt es zusätzlich den Schalter „Gelernte Rundung“
+   (lässt ctqs `--simple` weg: deutlich langsamer, bei wenigen Bit genauer).
+   Unter „Erweitert“ stellst du den Datentyp der nicht quantisierten Gewichte
+   (`--output-dtype`, bf16 oder fp16) und `--fallback` ein: Layer, die der
+   Layer-Schutz sonst in bf16 lässt, werden dann in einem zweiten Format
+   quantisiert (zum Beispiel INT8 in einem INT4-Modell).
+   Vor dem Start fragt das Tool nach, wenn die Ausgabedatei schon existiert,
+   und meldet, wenn auf dem Ziellaufwerk nach der Größenschätzung zu wenig
+   Platz ist. Die Systemprüfung warnt außerdem, wenn das Optimierer-Paket
+   `prodigy-plus-schedule-free` älter als 2.0 ist (ctqs gelernte Rundung,
+   also INT8 Block-Wise, NVFP4 und MXFP8, stürzt damit ab) und aktualisiert
+   es auf Knopfdruck.
 4. **Layer-Schutz** (Schritt 3): legt fest, welche empfindlichen Layer
    unquantisiert bleiben. Zur Auswahl stehen alle Presets aus
    `ctq --help-filters` deiner installierten Version plus vier eigene
@@ -210,7 +222,7 @@ Warteschlange (Log, Fortschritt und Abbrechen wie gewohnt).
   Schicht einen winzigen Tensor `comfy_attention.config`. Das sind keine Gewichte,
   sie werden nicht übernommen (Merge-Werkzeuge würden über einen uint8-Tensor
   stolpern).
-- **Grenzen:** Andere Formate (4-Bit-W4A8, FP8, NVFP4, MXFP8, blockweises INT8)
+- **Grenzen:** Andere Formate (INT4 W4A4, 4-Bit-W4A8, FP8, NVFP4, MXFP8, blockweises INT8)
   werden vorerst mit einer klaren Meldung abgelehnt. Der Datentyp-Wechsel ändert
   nur die Ausgabe, nicht, was schon an Genauigkeit verloren ist.
 

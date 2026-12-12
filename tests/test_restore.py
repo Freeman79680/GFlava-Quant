@@ -379,6 +379,21 @@ class RestoreSixBit(unittest.TestCase):
         with self.assertRaises(rb.RestoreError):
             rb.restore(str(self.src), str(self.out), "bf16", "cpu", True, log=lambda m: None)
 
+    def test_int4_layers_are_named_once_and_not_counted_as_scales_without_a_marker(self):
+        # ctq's INT4 W4A4 uses .weight_scale like INT8 does. It must show up as ONE unsupported format
+        # ("convrot_w4a4"), not additionally as "scales without a marker (older format)".
+        write_safetensors(self.src, {
+            "a.weight": ("I8", [8, 128], bytes(8 * 128)), "a.weight_scale": ("F32", [8], bytes(32)),
+            "a.comfy_quant": marker(format="convrot_w4a4", convrot=True, convrot_groupsize=256),
+        })
+        info = rb.scan(str(self.src))
+        self.assertEqual(info["unsupported"], {"INT4 W4A4 (convrot_w4a4, kein Rueckweg moeglich)": 1})
+        self.assertFalse(info["layers"])
+
+    def test_scales_without_any_marker_are_still_reported(self):
+        write_safetensors(self.src, {"a.weight": ("I8", [8, 128], bytes(8 * 128)), "a.weight_scale": ("F32", [8], bytes(32))})
+        self.assertEqual(rb.scan(str(self.src))["unsupported"], {"ohne Marker (aelteres Format)": 1})
+
     def test_attention_configs_are_not_copied(self):
         # Quantized ComfyUI models carry a tiny per-layer attention hint; it is no weight and must not end up
         # in a plain full-precision model (a merge tool would trip over a uint8 tensor).
@@ -423,6 +438,9 @@ class Naming(unittest.TestCase):
         self.assertEqual(Path(s("/m/model-INT8.safetensors")).name, "model-bf16.safetensors")
         self.assertEqual(Path(s("/m/mossImageINT8INT6_mossImageINT8.safetensors")).name, "mossImageINT8INT6_mossImageINT8_bf16.safetensors")
         self.assertEqual(Path(s("/m/something.safetensors")).name, "something_bf16.safetensors")
+        # ctq's own name for W6A8 files, and the way people name them by hand
+        self.assertEqual(Path(s("/m/model_w6a8.safetensors")).name, "model_bf16.safetensors")
+        self.assertEqual(Path(s("/m/Realism V2.0 INT6-W6A8 C92.safetensors")).name, "Realism V2.0 bf16 C92.safetensors")
 
 
 @unittest.skipUnless(HAVE_TORCH, "torch/numpy not installed")
