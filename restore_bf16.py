@@ -32,7 +32,10 @@ import struct
 import sys
 import time
 
-SUPPORTED_FORMATS = ("int8_tensorwise", "w6a8_int8")   # ctq's INT8 (with or without ConvRot); 6-bit weights, 8-bit activations
+# ctq's INT8 (with or without ConvRot), and the grouped formats with 6-bit or 4-bit weights and 8-bit activations
+SUPPORTED_FORMATS = ("int8_tensorwise", "w6a8_int8", "asym_w4a8_int8")
+SUPPORTED_TEXT = "INT8 (mit und ohne ConvRot), INT6 (W6A8) und W4A8"
+KIND_LABELS = {"int8": "INT8", "w6a8": "INT6", "w4a8": "INT4/W4A8"}
 UNSUPPORTED_NAMES = {"convrot_w4a4": "INT4 W4A4 (convrot_w4a4, kein Rueckweg moeglich)"}   # friendlier names for the error text
 DROPPED_SUFFIXES = (".comfy_attention.config",)      # ComfyUI runtime hints of a quantized model, not weights
 QUANT_META_KEY = "_quantization_metadata"
@@ -178,7 +181,7 @@ def scan(path):
         weight = header.get(base + ".weight") if base is not None else None
         scale = header.get(scale_key) if scale_key else None
         rel = header.get(rel_key) if rel_key else None
-        if weight is None or scale is None or (fmt == "w6a8_int8" and rel is None):
+        if weight is None or scale is None or (fmt != "int8_tensorwise" and rel is None):
             problems.append(f"{name}: Gewicht oder Skala fehlt")
             continue
         if base in layers:                      # the same layer listed twice (marker tensor and metadata)
@@ -204,8 +207,10 @@ def scan(path):
                             "marker_key": marker_key, "scale_key": scale_key, "rel_key": None}
             continue
 
-        # w6a8_int8: packed 6-bit codes [N, 3K/4], one fp8 relative scale per group of group_size values
-        # [N, K/group_size], one fp32 scale per row [N]; always rotated with ConvRot.
+        # w6a8_int8 / asym_w4a8_int8: packed codes [N, 3K/4] (6 bit) or [N, K/2] (4 bit), one fp8 relative scale
+        # per group of group_size values [N, K/group_size], one fp32 scale per row [N]; always rotated with
+        # ConvRot. The 4-bit format may bring a small table of values per layer (weight_codebook).
+        bits = 4 if fmt == "asym_w4a8_int8" else 6
         group_size = desc.get("group_size", 16)
         group = desc.get("convrot_groupsize", 256)
         if not isinstance(group_size, int) or group_size < 16 or group_size % 16:
@@ -218,16 +223,17 @@ def scan(path):
         if scale.get("dtype") != "F32" or [int(d) for d in scale["shape"]] != [rows]:
             problems.append(f"{name}: Kanal-Skala hat eine unerwartete Form {scale.get('shape')}")
             continue
-        if packed_cols * 8 == cols * 4:
-            unsupported["4-Bit-Gewichte (W4A8)"] = unsupported.get("4-Bit-Gewichte (W4A8)", 0) + 1
+        if packed_cols * 8 != cols * bits or (bits == 6 and cols % 32):
+            problems.append(f"{name}: gepackte Breite {packed_cols} passt nicht zu {cols} Werten bei {bits} Bit")
             continue
-        if packed_cols * 8 != cols * 6 or cols % 32:
-            problems.append(f"{name}: gepackte Breite {packed_cols} passt nicht zu {cols} Werten bei 6 Bit")
+        codebook_key = base + ".weight_codebook" if bits == 4 and base + ".weight_codebook" in header else None
+        if codebook_key and (header[codebook_key].get("dtype") != "F32" or _numel(header[codebook_key]["shape"]) != 16):
+            problems.append(f"{name}: Codebook hat eine unerwartete Form {header[codebook_key].get('shape')}")
             continue
         if not _is_power_of_4(group) or cols % group:
             problems.append(f"{name}: ConvRot-Gruppengroesse {group} passt nicht zu {cols} Eingaengen")
             continue
-        layers[base] = {"kind": "w6a8", "rows": rows, "cols": cols, "convrot": True, "group": group,
+        layers[base] = {"kind": "w4a8" if bits == 4 else "w6a8", "codebook_key": codebook_key, "rows": rows, "cols": cols, "convrot": True, "group": group,
                         "group_size": group_size, "scale_shape": [rows],
                         "marker_key": marker_key, "scale_key": scale_key, "rel_key": rel_key}
 
@@ -238,7 +244,7 @@ def scan(path):
 
     skipped = {k for k in keys if k.endswith(DROPPED_SUFFIXES)}
     for layer in layers.values():
-        skipped.update(k for k in (layer["marker_key"], layer["scale_key"], layer["rel_key"]) if k)
+        skipped.update(k for k in (layer["marker_key"], layer["scale_key"], layer["rel_key"], layer.get("codebook_key")) if k)
     input_bytes = sum(_nbytes(header[k]) for k in keys)
     output_bytes = {}
     for name, (_, size, _) in OUTPUT_DTYPES.items():
@@ -326,10 +332,30 @@ def dequantize_w6a8(q, s_rel, s_channel, layer, device):
     shifts = torch.tensor([0, 2, 4, 6], dtype=torch.int32, device=device)
     high = (packed[:, k // 2:].unsqueeze(-1) >> shifts) & 0x3
     codes |= high.reshape(n, k) << 4
-    values = (codes.to(torch.float32) - 32.0).view(n, k // size, size) * s_rel.to(device).to(torch.float32).unsqueeze(-1)
-    levels = values.view(n, k).round().clamp(-127, 127)
+    return _from_grouped_values(codes.to(torch.float32) - 32.0, s_rel, s_channel, layer, device)
+
+
+def _from_grouped_values(values, s_rel, s_channel, layer, device):
+    """The part W6A8 and W4A8 share: decoded values [N, K] -> (float32 weight, INT8 levels)."""
+    import torch
+    n, k, size = layer["rows"], layer["cols"], layer["group_size"]
+    scaled = values.view(n, k // size, size) * s_rel.to(device).to(torch.float32).unsqueeze(-1)
+    levels = scaled.view(n, k).round().clamp(-127, 127)
     w = levels * s_channel.to(device).to(torch.float32).view(n, 1)
     return _rotate(w, layer["group"], device), levels
+
+
+def dequantize_w4a8(q, s_rel, s_channel, codebook, layer, device):
+    """Packed 4-bit weight -> (float32 weight, INT8 levels). Storage: [N, K/2] bytes, even column = low nibble.
+    A code is a position in the layer's 16-value codebook; without one the codes are uniform around 8."""
+    import torch
+    n, k = layer["rows"], layer["cols"]
+    packed = q.to(device).view(torch.uint8).to(torch.int64)
+    codes = torch.empty(n, k, dtype=torch.int64, device=device)
+    codes[:, 0::2] = packed & 0xF
+    codes[:, 1::2] = (packed >> 4) & 0xF
+    values = codebook.to(device).to(torch.float32)[codes] if codebook is not None else codes.to(torch.float32) - 8.0
+    return _from_grouped_values(values, s_rel, s_channel, layer, device)
 
 
 def mismatching_levels(w, levels, s_channel, layer, device):
@@ -342,10 +368,13 @@ def mismatching_levels(w, levels, s_channel, layer, device):
     return int(((again != levels) & used).sum().item())
 
 
-def convert_layer(layer, q, scale, rel, device, verify):
+def convert_layer(layer, q, scale, rel, device, verify, codebook=None):
     """-> (float32 weight, number of values the self-check could not reproduce)."""
-    if layer["kind"] == "w6a8":
-        w, levels = dequantize_w6a8(q, rel, scale, layer, device)
+    if layer["kind"] in ("w6a8", "w4a8"):
+        if layer["kind"] == "w6a8":
+            w, levels = dequantize_w6a8(q, rel, scale, layer, device)
+        else:
+            w, levels = dequantize_w4a8(q, rel, scale, codebook, layer, device)
         return w, (mismatching_levels(w, levels, scale, layer, device) if verify else 0)
     w = dequantize(q, scale, layer, device)
     return w, (mismatching_values(w, q, scale, layer, device) if verify else 0)
@@ -392,7 +421,7 @@ def restore(input_path, output_path, dtype="bf16", device="auto", verify=True, l
         raise RestoreError("Die Datei kann nicht umgewandelt werden: " + "; ".join(info["problems"][:3]))
     if info["unsupported"]:
         found = ", ".join(f"{name} ({n} Schichten)" for name, n in info["unsupported"].items())
-        raise RestoreError(f"Diese Quantisierungsformate werden noch nicht unterstuetzt: {found}. Unterstuetzt sind INT8 (mit und ohne ConvRot) und INT6 (W6A8).")
+        raise RestoreError(f"Diese Quantisierungsformate werden noch nicht unterstuetzt: {found}. Unterstuetzt sind {SUPPORTED_TEXT}.")
     layers, header, data_start = info["layers"], info["header"], info["data_start"]
     if not layers:
         raise RestoreError("In der Datei wurden keine quantisierten Schichten gefunden.")
@@ -451,8 +480,11 @@ def restore(input_path, output_path, dtype="bf16", device="auto", verify=True, l
                     rel = None
                     if layer["rel_key"]:
                         rel = torch.frombuffer(bytearray(_read_range(src, data_start, header[layer["rel_key"]])), dtype=torch.float8_e4m3fn).reshape(header[layer["rel_key"]]["shape"])
+                    codebook = None
+                    if layer.get("codebook_key"):
+                        codebook = torch.frombuffer(bytearray(_read_range(src, data_start, header[layer["codebook_key"]])), dtype=torch.float32)
                     try:
-                        w, bad = convert_layer(layer, q, scale, rel, device, verify)
+                        w, bad = convert_layer(layer, q, scale, rel, device, verify, codebook)
                     except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
                         # Not enough free VRAM (ComfyUI may be using it) or no usable GPU: do this layer on the CPU.
                         if device == "cpu":
@@ -461,14 +493,14 @@ def restore(input_path, output_path, dtype="bf16", device="auto", verify=True, l
                         if not isinstance(e, torch.cuda.OutOfMemoryError):
                             log(f"Hinweis: Die Grafikkarte ist nicht nutzbar ({str(e).splitlines()[0][:100]}), es wird auf dem Prozessor weitergerechnet.")
                             device = "cpu"
-                        w, bad = convert_layer(layer, q, scale, rel, "cpu", verify)
+                        w, bad = convert_layer(layer, q, scale, rel, "cpu", verify, codebook)
                     if verify:
                         stats["checked"] += 1
                         stats["mismatches"] += bad
                         if bad:
                             log(f"WARNUNG: {base}: {bad} Werte stimmen nach der Rueckrechnung nicht ueberein.")
                     dst.write(_to_bytes(w.to(out_dtype)))
-                    log(f"({index}/{total}) Entpackt ({'INT6' if layer['kind'] == 'w6a8' else 'INT8'} -> {dtype}): {key}")
+                    log(f"({index}/{total}) Entpackt ({KIND_LABELS[layer['kind']]} -> {dtype}): {key}")
                 else:
                     src.seek(data_start + int(header[key]["data_offsets"][0]))
                     _copy(src, dst, _nbytes(header[key]))

@@ -75,7 +75,7 @@ app = Flask(__name__, static_folder=None)
 # with a hint.
 # ---------------------------------------------------------------------------
 
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.5.0"
 SCRIPT_DIR = Path(__file__).resolve().parent
 LOG_DIR = SCRIPT_DIR / "logs"
 LOG_DIR.mkdir(exist_ok=True)
@@ -307,11 +307,28 @@ FORMAT_PRESETS = {
         "learned_ok": True,
         "bits": 4.25,
     },
+    "w4a8": {
+        "label": "W4A8 (4-Bit-Gewichte, ConvRot)",
+        "label_en": "W4A8 (4-bit weights, ConvRot)",
+        "description": "4-Bit-Gewichte mit Hadamard-Rotation und kleiner Wertetabelle je Layer, gerechnet wird mit "
+                        "INT8-Aktivierung. Etwa 30 % der Originalgroesse. ComfyUI liest das Format nativ "
+                        "(asym_w4a8_int8). Zurueck nach bf16 ist moeglich.",
+        "description_en": "4-bit weights with Hadamard rotation and a small value table per layer, computed with INT8 "
+                           "activations. About 30% of the original size. ComfyUI reads the format natively "
+                           "(asym_w4a8_int8). Back to bf16 is possible.",
+        "flags": ["--w4a8", "--simple"],
+        "needs_groupsize": False,
+        "marker_fix": False,
+        "verified": False,
+        "learned_ok": True,
+        "bits": 4.75,
+        "min_ctq15": True,
+    },
 }
 
 # Options of ctq that we pass on in the "Advanced" area.
 OUTPUT_DTYPES = {"bf16": None, "fp16": "float16"}   # None = ctq's default (bfloat16), no flag needed
-FALLBACK_TYPES = ("fp8", "int8", "mxfp8", "nvfp4", "int4", "w6a8")
+FALLBACK_TYPES = ("fp8", "int8", "mxfp8", "nvfp4", "int4", "w6a8", "w4a8")
 
 # Layer exclusion presets. "regex" = custom value for --exclude-layers
 # (with "verified": true we tested it end-to-end ourselves, otherwise it is a
@@ -349,8 +366,8 @@ EXCLUDE_PRESETS = {
     # published weights: protects the input/output projections, the time and modulation layers and the
     # text projection; the 42 main blocks (layers.N.proj.*) are quantized. Not tested with real weights.
     "moss_image_custom": {
-        "label": "MOSS-Image (Base/SFT) -- Regex-Vorschlag, von uns nicht verifiziert",
-        "label_en": "MOSS-Image (Base/SFT) -- suggested regex, not verified by us",
+        "label": "MOSS-Image (Base/SFT) -- entspricht ctqs --moss_image",
+        "label_en": "MOSS-Image (Base/SFT) -- same layers as ctq's --moss_image",
         "chip": "MOSS-Image",
         "kind": "regex",
         "value": r"(text_embedder|video_embedder|time_embedding|shared_block_modulation|video_head_modulation|final_linear_video)",
@@ -466,15 +483,17 @@ EXCLUDE_PRESETS = {
     "ctq_gemma4": {
         "label": "ctq --gemma4 (Text-Encoder)", "label_en": "ctq --gemma4 (text encoder)",
         "chip": "Gemma4", "kind": "builtin", "value": "--gemma4",
-        "filter_desc": "Gemma4 text/multimodal model: skip audio, per_layer_input_gate, per_layer_projection, "
-                        "vision, multi_modal_projector",
+        "filter_desc": "Gemma4 text/multimodal model: skip audio, per-layer gates and projections, audio and "
+                        "embedding projectors, patch embedders, vision, multi_modal_projector",
     },
     "ctq_qwen_vlm": {
         "label": "ctq --qwen_vlm (Qwen3-VL Text-Encoder)",
         "label_en": "ctq --qwen_vlm (Qwen3-VL text encoder)",
         "chip": "Qwen3-VL", "kind": "builtin", "value": "--qwen_vlm",
-        "filter_desc": "Qwen VLM family: skip first/last language layers, embeddings, MTP, and the full "
-                        "visual encoder",
+        # Since ctq 1.5.0 --qwen_vlm no longer protects embeddings, output head and vision encoder.
+        "extra_flags_ctq15": ["--text_embed_head", "--visual_tower"],
+        "filter_desc": "Qwen VLM essentials: skip GatedDeltaNet in_proj_a/b, MTP, and visual merger/pos_embed; "
+                        "plus embed_tokens, lm_head and the whole vision tower",
     },
     "ctq_t5xxl": {
         "label": "ctq --t5xxl (Text-Encoder)", "label_en": "ctq --t5xxl (text encoder)",
@@ -497,13 +516,98 @@ EXCLUDE_PRESETS = {
         "chip": "Text-Encoder (allg.)", "kind": "builtin", "value": "--generic_text",
         "filter_desc": "Generic text encoder: skip MLP layers (down/up/gate proj)",
     },
+    "ctq_umt5": {
+        "label": "ctq --umt5 (UMT5 (Text-Encoder))",
+        "label_en": "ctq --umt5 (UMT5 (text encoder))",
+        "chip": "UMT5", "kind": "builtin", "value": "--umt5", "min_ctq15": True,
+        "filter_desc": "UMT5 text encoder: skip norms/embeddings and keep relative_attention_bias high-precision",
+    },
+    "ctq_text_embed_head": {
+        "label": "ctq --text_embed_head (Embeddings + Ausgabekopf)",
+        "label_en": "ctq --text_embed_head (embeddings + output head)",
+        "chip": "Embed + Head", "kind": "builtin", "value": "--text_embed_head", "min_ctq15": True,
+        "filter_desc": "Shared LLM/VLM embeddings and output head: skip embed_tokens and lm_head",
+    },
+    "ctq_visual_tower": {
+        "label": "ctq --visual_tower (Vision-Teil)",
+        "label_en": "ctq --visual_tower (vision tower)",
+        "chip": "Vision-Teil", "kind": "builtin", "value": "--visual_tower", "min_ctq15": True,
+        "filter_desc": "Shared VLM vision tower: skip visual., vision_model., and vision_tower. encoders",
+    },
+    "ctq_wevisone_vl": {
+        "label": "ctq --wevisone_vl (WeVisOne-VL)",
+        "label_en": "ctq --wevisone_vl (WeVisOne-VL)",
+        "chip": "WeVisOne-VL", "kind": "builtin", "value": "--wevisone_vl", "min_ctq15": True,
+        "filter_desc": "WeVisOne-VL: skip visual encoder and mask_decoder layers",
+    },
+    "ctq_hidream_o1": {
+        "label": "ctq --hidream_o1 (HiDream-O1-Image)",
+        "label_en": "ctq --hidream_o1 (HiDream-O1-Image)",
+        "chip": "HiDream-O1", "kind": "builtin", "value": "--hidream_o1", "min_ctq15": True,
+        "filter_desc": "HiDream-O1-Image: skip norms/embeddings and keep visual.patch_embed and visual.pos_embed high-precision",
+    },
+    "ctq_direct3d": {
+        "label": "ctq --direct3d (Direct3D-v3)",
+        "label_en": "ctq --direct3d (Direct3D-v3)",
+        "chip": "Direct3D", "kind": "builtin", "value": "--direct3d", "min_ctq15": True,
+        "filter_desc": "Direct3D-v3: keep decoder input/res/final, t_embedder, and x_embedder high-precision",
+    },
+    "ctq_trellis2": {
+        "label": "ctq --trellis2 (TRELLIS.2)",
+        "label_en": "ctq --trellis2 (TRELLIS.2)",
+        "chip": "TRELLIS.2", "kind": "builtin", "value": "--trellis2", "min_ctq15": True,
+        "filter_desc": "TRELLIS.2: keep adaLN_modulation, input_layer, out_layer, and t_embedder high-precision",
+    },
+    "ctq_minimax_music3": {
+        "label": "ctq --minimax_music3 (MiniMax-Music-3)",
+        "label_en": "ctq --minimax_music3 (MiniMax-Music-3)",
+        "chip": "Music-3", "kind": "builtin", "value": "--minimax_music3", "min_ctq15": True,
+        "filter_desc": "MiniMax-Music-3 DiT: keep timestep_features, to_timestep_embed, project_in, and project_out high-precision",
+    },
+    "ctq_seedvr2": {
+        "label": "ctq --seedvr2 (SeedVR2 (Video))",
+        "label_en": "ctq --seedvr2 (SeedVR2 (video))",
+        "chip": "SeedVR2", "kind": "builtin", "value": "--seedvr2", "min_ctq15": True,
+        "filter_desc": "SeedVR2: keep vid_in/out, txt_in, and emb_in projection layers high-precision",
+    },
+    "ctq_fibo2": {
+        "label": "ctq --fibo2 (Fibo-2.0)",
+        "label_en": "ctq --fibo2 (Fibo-2.0)",
+        "chip": "Fibo-2", "kind": "builtin", "value": "--fibo2", "min_ctq15": True,
+        "filter_desc": "Fibo-2.0: keep x_embedder, t_embedder, final_layer, and adaLN_modulation high-precision",
+    },
+    "ctq_pan2": {
+        "label": "ctq --pan2 (PAN2)",
+        "label_en": "ctq --pan2 (PAN2)",
+        "chip": "PAN2", "kind": "builtin", "value": "--pan2", "min_ctq15": True,
+        "filter_desc": "PAN2: keep curve-basis AdaLN, context_embedder, context_refiner, and proj_out high-precision",
+    },
+    "ctq_pixeldit": {
+        "label": "ctq --pixeldit (PixelDiT)",
+        "label_en": "ctq --pixeldit (PixelDiT)",
+        "chip": "PixelDiT", "kind": "builtin", "value": "--pixeldit", "min_ctq15": True,
+        "filter_desc": "PixelDiT: keep embedders, final/adaLN, lq_proj/pit_lq_gate, and pixel_blocks MLP high-precision (quantizes pixel_blocks attn)",
+    },
+    "ctq_mage_flow": {
+        "label": "ctq --mage_flow (Mage-Flow)",
+        "label_en": "ctq --mage_flow (Mage-Flow)",
+        "chip": "Mage-Flow", "kind": "builtin", "value": "--mage_flow", "min_ctq15": True,
+        "filter_desc": "Mage-Flow: keep img_in, norm_out, proj_out, time_text_embed, and txt_in high-precision",
+    },
+    "ctq_ming_image": {
+        "label": "ctq --ming_image (Ming-Image)",
+        "label_en": "ctq --ming_image (Ming-Image)",
+        "chip": "Ming-Image", "kind": "builtin", "value": "--ming_image", "min_ctq15": True,
+        "filter_desc": "Ming-Image DiT: keep cap_embedder.1, final_layer, t_embedder, and x_embedder high-precision",
+    },
 }
 
 # Which fields we keep in the .comfy_quant marker, depending on the "format"
 # value stored IN the marker itself. Only for formats that we compared against
 # an official Comfy-Org file ourselves.
 MARKER_ALLOWED_FIELDS = {
-    "int8_tensorwise": ["format", "convrot", "convrot_groupsize"],
+    # full_precision_matrix_mult: ComfyUI reads it per layer; ctq writes it for --full_precision_matrix_mult.
+    "int8_tensorwise": ["format", "convrot", "convrot_groupsize", "full_precision_matrix_mult"],
 }
 
 # ---------------------------------------------------------------------------
@@ -632,6 +736,10 @@ def build_model_detection_registry():
         # Flux.2-Klein files.
         registry += [
             {"preset_key": "ctq_anima", "require": ["llm_adapter", "adaln_modulation"], "forbid": []},
+            # ctq 1.5.0 filters; signatures taken from their layer names, not yet checked against real files
+            {"preset_key": "ctq_seedvr2", "require": ["vid_in.proj", "vid_out.proj"], "forbid": []},
+            {"preset_key": "ctq_minimax_music3", "require": ["to_timestep_embed", "timestep_features"], "forbid": []},
+            {"preset_key": "ctq_pixeldit", "require": ["pixel_embedder", "pixel_blocks"], "forbid": []},
             {"preset_key": "ctq_flux2", "require": ["stream_modulation"], "forbid": []},
             {"preset_key": "ctq_qwen", "require": ["img_mod"],
              "forbid": ["llm_adapter", "stream_modulation", "double_blocks"]},
@@ -890,6 +998,50 @@ def resolve_low_memory_flag(mode, input_path, log):
 # ---------------------------------------------------------------------------
 
 
+def ctq_has_15_features():
+    """True if the installed ctq is 1.5.0 or newer (also when the version cannot be read: an older ctq rejects
+    unknown flags loudly, while leaving a protection flag out on a new one would be silent)."""
+    version = _version_tuple(_installed_version("convert_to_quant"))
+    return version is None or version >= (1, 5, 0)
+
+
+def recipe_bits(name):
+    """Rough bits per weight of a ctq quantization preset, judged by its name (only for the size estimate)."""
+    for part, bits in (("w4a8", 4.75), ("w6a8", 6.5), ("nvfp4", 5), ("mxfp8", 8.25)):
+        if part in name:
+            return bits
+    return 8
+
+
+def format_info(format_key, options=None):
+    """The entry of FORMAT_PRESETS, or for a ctq recipe (format "recipe", options["recipe"]) the same fields."""
+    if format_key != RECIPE_FORMAT_KEY:
+        return FORMAT_PRESETS[format_key]
+    name = options["recipe"]
+    return {"flags": ["--quant-preset", name, "--simple"], "needs_groupsize": False, "learned_ok": True,
+            "marker_fix": name.endswith("_int8_convrot"), "verified": False, "bits": recipe_bits(name)}
+
+
+def builtin_flags(preset):
+    """The ctq filter flag(s) of a "builtin" layer-protection preset, as one space separated string. Flags that only
+    newer ctq versions know are added when such a version (or an unknown one) is installed: an older ctq would reject
+    them, while leaving them out on a new one would silently quantize the layers they protect."""
+    flags = [preset["value"]]
+    extra = preset.get("extra_flags_ctq15")
+    if extra and ctq_has_15_features():
+        flags += extra
+    return " ".join(flags)
+
+
+def uses_fp8_int8_learned_rounding(format_key, flags, options):
+    """ctq's CPU fallback on a full graphics card only exists for learned rounding of FP8 and INT8."""
+    if "--simple" in flags:
+        return False
+    if format_key == RECIPE_FORMAT_KEY:
+        return "int8" in options.get("recipe", "") or "fp8" in options.get("recipe", "")
+    return format_key in ("int8_block", "fp8")
+
+
 def build_ctq_command(program, input_path, output_path, format_key, exclude_arg,
                       extra_builtin_flag, convrot_groupsize, block_size, extra_args, low_memory,
                       options=None):
@@ -897,9 +1049,15 @@ def build_ctq_command(program, input_path, output_path, format_key, exclude_arg,
     command preview so that both are guaranteed to be identical.
 
     options (all optional): learned (bool) = optimize the rounding instead of --simple (only for formats
-    with learned_ok), output_dtype ("bf16"/"fp16"), fallback (ctq type for the protected layers)."""
+    with learned_ok), output_dtype ("bf16"/"fp16"), fallback (ctq type for the protected layers), oom_cpu (bool),
+    recipe (ctq quantization preset, only with format "recipe": it brings its own formats and protected layers,
+    so layer protection, fallback and data type are not passed)."""
     options = options or {}
-    fmt = FORMAT_PRESETS[format_key]
+    fmt = format_info(format_key, options)
+    is_recipe = format_key == RECIPE_FORMAT_KEY
+    if is_recipe:
+        exclude_arg = extra_builtin_flag = None
+        options = dict(options, fallback="", output_dtype="bf16")
     cmd = [program, "-i", input_path, "-o", output_path]
     flags = list(fmt["flags"])
     if options.get("learned") and fmt.get("learned_ok"):
@@ -915,7 +1073,7 @@ def build_ctq_command(program, input_path, output_path, format_key, exclude_arg,
     if exclude_arg:
         cmd += ["--exclude-layers", exclude_arg]
     if extra_builtin_flag:
-        cmd += [extra_builtin_flag]
+        cmd += extra_builtin_flag.split()
     if OUTPUT_DTYPES.get(options.get("output_dtype")):
         cmd += ["--output-dtype", OUTPUT_DTYPES[options["output_dtype"]]]
     if options.get("fallback") in FALLBACK_TYPES:
@@ -923,6 +1081,8 @@ def build_ctq_command(program, input_path, output_path, format_key, exclude_arg,
         # --simple does not cover the fallback layers: without this ctq optimizes their rounding (slow).
         if "--simple" in flags:
             cmd += ["--fallback-simple"]
+    if options.get("oom_cpu") and uses_fp8_int8_learned_rounding(format_key, flags, options) and ctq_has_15_features():
+        cmd += ["--oom-cpu-fallback"]
     if extra_args:
         cmd += extra_args.split()
     return cmd
@@ -935,7 +1095,7 @@ def _human_size(n):
         n /= 1024
 
 
-def estimate_output_bytes(input_path, format_key):
+def estimate_output_bytes(input_path, format_key, options=None):
     """Rough size of the quantized file: everything that ctq can quantize (2-D 16/32-bit weights) shrinks to
     the format's bits per weight. Protected layers stay larger, so the real file is a bit bigger. None if the
     file cannot be read."""
@@ -944,7 +1104,7 @@ def estimate_output_bytes(input_path, format_key):
         size = os.path.getsize(input_path)
     except Exception:
         return None
-    bits = FORMAT_PRESETS[format_key].get("bits", 8)
+    bits = format_info(format_key, options).get("bits", 8)
     return max(0, int(size - analysis["bytes_16bit_2d"] * (1 - bits / 16) - analysis["bytes_32bit_2d"] * (1 - bits / 32)))
 
 
@@ -965,16 +1125,17 @@ def free_space_problem(output_path, needed_bytes):
             f"gebraucht, frei sind {_human_size(free)}.")
 
 
-def quantize_space_problem(input_path, output_path, format_key):
+def quantize_space_problem(input_path, output_path, format_key, options=None):
     """Free-space check for a quantization job. The marker fix rewrites the finished file once, so while it
     runs the file exists twice."""
-    est = estimate_output_bytes(input_path, format_key)
+    est = estimate_output_bytes(input_path, format_key, options)
     if est is None:
         return None
-    return free_space_problem(output_path, est * (2 if FORMAT_PRESETS[format_key].get("marker_fix") else 1))
+    return free_space_problem(output_path, est * (2 if format_info(format_key, options).get("marker_fix") else 1))
 
 
 RESTORE_FORMAT_KEY = "restore_bf16"   # job "format" of the Back-to-bf16 tool (not a quantization format)
+RECIPE_FORMAT_KEY = "recipe"          # job "format" of a ctq --quant-preset run (the name is in options["recipe"])
 
 
 def build_restore_command(input_path, output_path, dtype, device):
@@ -1059,9 +1220,9 @@ def run_job(job_id, input_path, output_path, format_key, exclude_arg, extra_buil
                                            "Erst 'pip install convert-to-quant' ausfuehren.")
                 return
 
-            fmt = FORMAT_PRESETS[format_key]
+            fmt = format_info(format_key, options)
             # Jobs ahead in the queue may have filled the drive since this one was queued.
-            problem = quantize_space_problem(input_path, output_path, format_key)
+            problem = quantize_space_problem(input_path, output_path, format_key, options)
             if problem:
                 log("FEHLER: " + problem)
                 set_status("error", error=problem)
@@ -1211,20 +1372,70 @@ def api_config():
                 "description": v["description"], "description_en": v.get("description_en", v["description"]),
                 "verified": v["verified"], "bits": v.get("bits", 8), "learned_ok": bool(v.get("learned_ok")),
             }
-            for k, v in FORMAT_PRESETS.items()
+            for k, v in FORMAT_PRESETS.items() if ctq_has_15_features() or not v.get("min_ctq15")
         },
+        "ctq15": ctq_has_15_features(),
         "excludes": {
             k: {
                 "label": v["label"], "label_en": v.get("label_en", v["label"]),
-                "kind": v["kind"], "value": v["value"],
+                "kind": v["kind"], "value": builtin_flags(v) if v["kind"] == "builtin" else v["value"],
                 "chip": v.get("chip"), "verified": v.get("verified"),
                 "filter_desc": v.get("filter_desc"),
                 "filter_desc_note_de": v.get("filter_desc_note_de"),
                 "filter_desc_note_en": v.get("filter_desc_note_en"),
             }
-            for k, v in EXCLUDE_PRESETS.items()
+            for k, v in EXCLUDE_PRESETS.items() if ctq_has_15_features() or not v.get("min_ctq15")
         },
     })
+
+
+# Which detected architectures (layer-protection preset keys) a family of ctq recipes belongs to. ctq does not
+# check whether a recipe fits the model (a wrong one quantizes everything without protection), so the page only
+# recommends recipes of the detected architecture. Families without an entry here cannot be detected.
+RECIPE_FAMILY_ARCH = {
+    "boogu": ["ctq_boogu"], "chroma": ["ctq_distillation_large"], "gemma4": ["ctq_gemma4"],
+    "hidream_o1": ["ctq_hidream_o1"], "ideogram4": ["ctq_ideogram4"], "krea2": ["ctq_krea2"],
+    "minimaxh3": ["ctq_minimaxh3"], "qwen_image": ["ctq_qwen"], "qwen_vlm": ["ctq_qwen_vlm"], "wan": ["ctq_wan"],
+    "zimage": ["ctq_zimage", "ctq_zimage_refiner"],
+}
+_RECIPES = {"key": None, "list": []}
+_RECIPES_LOCK = threading.Lock()
+
+
+def parse_recipe_list(text):
+    """Reads the output of `ctq --list-quant-presets`: "[family]" headings followed by "  name  description"."""
+    recipes, seen, family = [], set(), None
+    for line in text.splitlines():
+        heading = re.fullmatch(r"\[([a-z0-9_]+)\]", line.strip())
+        if heading:
+            family = heading.group(1)
+            continue
+        entry = re.match(r"\s+([a-z0-9]+(?:_[a-z0-9]+)+)\s{2,}(\S.*)", line)
+        if entry and family and entry.group(1) not in seen:
+            seen.add(entry.group(1))
+            recipes.append({"name": entry.group(1), "family": family, "description": entry.group(2).strip(),
+                            "arch": RECIPE_FAMILY_ARCH.get(family, []), "bits": recipe_bits(entry.group(1))})
+    return recipes
+
+
+def list_recipes():
+    """ctq's built-in quantization presets. Asked once per ctq version (starting ctq loads PyTorch: seconds)."""
+    if not CTQ_EXE or not ctq_has_15_features():
+        return []
+    key = (CTQ_EXE, _installed_version("convert_to_quant"))
+    with _RECIPES_LOCK:
+        if _RECIPES["key"] != key:
+            code, out = _run_cmd([CTQ_EXE, "--list-quant-presets"], timeout=90)
+            found = parse_recipe_list(out) if code == 0 else []
+            if not found:
+                return []       # not cached: try again next time
+            _RECIPES.update(key=key, list=found)
+        return _RECIPES["list"]
+
+
+@app.route("/api/recipes")
+def api_recipes():
+    return jsonify({"recipes": list_recipes()})
 
 
 @app.route("/api/ctq_help")
@@ -1284,15 +1495,21 @@ def parse_quantize_request(data, strict=True):
             return None, (f"Eingabedatei nicht gefunden: {input_path}", 400)
         if not input_path.lower().endswith(".safetensors"):
             return None, ("Die Eingabedatei muss eine .safetensors-Datei sein.", 400)
-    if format_key not in FORMAT_PRESETS:
+    recipe = (data.get("recipe") or "").strip()
+    if recipe:
+        if not re.fullmatch(r"[a-z0-9_]+", recipe):
+            return None, ("Unbekanntes Rezept.", 400)
+        format_key = RECIPE_FORMAT_KEY
+    elif format_key not in FORMAT_PRESETS:
         return None, ("Unbekanntes Quantisierungs-Format.", 400)
+    info = format_info(format_key, {"recipe": recipe})
 
     try:
         convrot_groupsize = int(convrot_groupsize)
     except (TypeError, ValueError):
         return None, ("ConvRot-Gruppengroesse muss eine Zahl sein.", 400)
     # ctq strictly requires a power of 4 here (per `ctq --help-experimental`).
-    if FORMAT_PRESETS[format_key].get("needs_groupsize") and convrot_groupsize not in (4, 16, 64, 256, 1024):
+    if info.get("needs_groupsize") and convrot_groupsize not in (4, 16, 64, 256, 1024):
         return None, ("ConvRot-Gruppengroesse muss 4, 16, 64, 256 oder 1024 sein (Potenz von 4).", 400)
 
     try:
@@ -1305,7 +1522,7 @@ def parse_quantize_request(data, strict=True):
     cmd_input = input_path or PLACEHOLDER_INPUT
     if not output_path:
         base, ext = os.path.splitext(cmd_input)
-        output_path = f"{base}_{format_key}{ext}"
+        output_path = f"{base}_{recipe or format_key}{ext}"
 
     if strict:
         # Otherwise ctq would overwrite the not-yet-quantized original file --
@@ -1327,15 +1544,16 @@ def parse_quantize_request(data, strict=True):
             if preset["kind"] == "regex":
                 exclude_arg = preset["value"]
             elif preset["kind"] == "builtin":
-                extra_builtin_flag = preset["value"]
+                extra_builtin_flag = builtin_flags(preset)
 
     return {
         "input_path": cmd_input, "input_exists": input_exists, "output_path": output_path,
         "format_key": format_key, "exclude_arg": exclude_arg, "extra_builtin_flag": extra_builtin_flag,
         "convrot_groupsize": convrot_groupsize, "block_size": block_size,
         "extra_args": extra_args, "low_memory_mode": low_memory_mode,
-        "options": {"learned": bool(data.get("learned")) and bool(FORMAT_PRESETS[format_key].get("learned_ok")),
-                    "output_dtype": output_dtype, "fallback": fallback},
+        "options": {"learned": bool(data.get("learned")) and bool(info.get("learned_ok")),
+                    "output_dtype": output_dtype, "fallback": fallback,
+                    "oom_cpu": bool(data.get("oom_cpu")), "recipe": recipe},
     }, None
 
 
@@ -1396,14 +1614,15 @@ def api_quantize():
     # ctq overwrites an existing file without asking -- so the page has to confirm that first.
     if os.path.exists(p["output_path"]) and not data.get("overwrite"):
         return jsonify({"error": f"Die Ausgabedatei gibt es schon: {p['output_path']}", "exists": True}), 409
-    problem = quantize_space_problem(p["input_path"], p["output_path"], p["format_key"])
+    problem = quantize_space_problem(p["input_path"], p["output_path"], p["format_key"], p["options"])
     if problem:
         return jsonify({"error": problem}), 400
 
     job_id = str(uuid.uuid4())
     job = {
         "status": "queued", "log": [], "progress": 0,
-        "name": Path(p["input_path"]).name, "format": p["format_key"],
+        "name": Path(p["input_path"]).name,
+        "format": "recipe:" + p["options"]["recipe"] if p["options"]["recipe"] else p["format_key"],
         "input_path": p["input_path"], "output_path": p["output_path"],
         "created_at": time.time(),
         "params": (p["input_path"], p["output_path"], p["format_key"], p["exclude_arg"],
@@ -1443,7 +1662,7 @@ def suggest_restore_output(input_path, dtype="bf16"):
     'x_bf16.safetensors', otherwise '_bf16' is appended."""
     p = Path(input_path)
     stem = p.stem
-    new = re.sub(r"(?i)(?<![A-Za-z0-9])(?:int6[_-]?w6a8|w6a8|int8(?:[_-]?convrot)?)(?![A-Za-z0-9])", dtype, stem, count=1)
+    new = re.sub(r"(?i)(?<![A-Za-z0-9])(?:int6[_-]?w6a8|w6a8|int4[_-]?w4a8|w4a8|int8(?:[_-]?convrot)?)(?![A-Za-z0-9])", dtype, stem, count=1)
     if new == stem:
         new = f"{stem}_{dtype}"
     return str(p.with_name(new + ".safetensors"))
@@ -1515,7 +1734,7 @@ def api_restore():
     if info["unsupported"]:
         found = ", ".join(f"{name} ({n} Schichten)" for name, n in info["unsupported"].items())
         return jsonify({"error": f"Diese Quantisierungsformate werden noch nicht unterstuetzt: {found}. "
-                                 "Unterstuetzt sind INT8 (mit und ohne ConvRot) und INT6 (W6A8)."}), 400
+                                 f"Unterstuetzt sind {restore_bf16.SUPPORTED_TEXT}."}), 400
     if not info["layers"]:
         return jsonify({"error": "In der Datei wurden keine quantisierten Schichten gefunden."}), 400
     problem = free_space_problem(output_path, info["output_bytes"].get(dtype))
@@ -1709,6 +1928,8 @@ def clean_preset_settings(s):
         "custom_regex": str(s.get("custom_regex") or "")[:2000],
         "extra_args": str(s.get("extra_args") or "")[:2000],
         "learned": bool(s.get("learned")), "output_dtype": dtype, "fallback": fallback,
+        "oom_cpu": bool(s.get("oom_cpu")),
+        "recipe": str(s.get("recipe") or "") if re.fullmatch(r"[a-z0-9_]*", str(s.get("recipe") or "")) else "",
     }, None
 
 

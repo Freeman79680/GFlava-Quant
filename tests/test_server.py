@@ -357,7 +357,8 @@ class NewFormatsAndOptions(unittest.TestCase):
         ok = {"input_path": "", "format": "w6a8", "learned": True, "output_dtype": "fp16", "fallback": "int8"}
         p, err = q.parse_quantize_request(ok, strict=False)
         self.assertIsNone(err)
-        self.assertEqual(p["options"], {"learned": True, "output_dtype": "fp16", "fallback": "int8"})
+        self.assertEqual(p["options"], {"learned": True, "output_dtype": "fp16", "fallback": "int8",
+                                        "oom_cpu": False, "recipe": ""})
         self.assertEqual(q.parse_quantize_request(dict(ok, output_dtype="fp64"), strict=False)[1][1], 400)
         self.assertEqual(q.parse_quantize_request(dict(ok, fallback="zip"), strict=False)[1][1], 400)
         p, _ = q.parse_quantize_request(dict(ok, format="int8_convrot"), strict=False)
@@ -376,6 +377,114 @@ class NewFormatsAndOptions(unittest.TestCase):
         formats = q.app.test_client().get("/api/config").get_json()["formats"]
         self.assertEqual((formats["w6a8"]["bits"], formats["w6a8"]["learned_ok"]), (6.5, True))
         self.assertFalse(formats["int8_convrot"]["learned_ok"])
+
+
+class Ctq15(unittest.TestCase):
+    """Changes that came with ctq 1.4.2 / 1.5.0."""
+
+    def flags(self, version):
+        with mock.patch.object(q, "_installed_version", return_value=version):
+            return q.builtin_flags(q.EXCLUDE_PRESETS["ctq_qwen_vlm"]).split()
+
+    def test_qwen_vlm_keeps_embeddings_head_and_vision_tower_protected(self):
+        self.assertEqual(self.flags("1.5.0"), ["--qwen_vlm", "--text_embed_head", "--visual_tower"])
+        self.assertEqual(self.flags(None), ["--qwen_vlm", "--text_embed_head", "--visual_tower"])
+        self.assertEqual(self.flags("1.4.1"), ["--qwen_vlm"])        # there --qwen_vlm still covers all of it
+
+    def test_several_filter_flags_become_several_arguments(self):
+        cmd = q.build_ctq_command("ctq", "i", "o", "int8_convrot", None, "--a --b", 256, 128, "", False)
+        self.assertEqual(cmd[-2:], ["--a", "--b"])
+
+    def test_marker_fix_keeps_full_precision_matrix_mult(self):
+        self.assertIn("full_precision_matrix_mult", q.MARKER_ALLOWED_FIELDS["int8_tensorwise"])
+
+
+def ctq_version(version):
+    return mock.patch.object(q, "_installed_version", return_value=version)
+
+
+RECIPE_LIST = """
+Available --quant-preset configurations (Comfy-Org verified):
+============================================================
+
+[qwen_vlm]
+  qwen3vl_w4a8                   Qwen3-VL W4A8 mixed: 252 asym_w4a8_int8 LM layers
+[zimage]
+  zimage_int8_convrot            Z-Image / Turbo INT8 ConvRot-256: 6 F32 skips
+"""
+
+
+class Recipes(unittest.TestCase):
+    def test_list_is_parsed_once_per_name_with_architecture_and_bits(self):
+        found = q.parse_recipe_list(RECIPE_LIST + RECIPE_LIST)          # ctq prints the list twice
+        self.assertEqual([r["name"] for r in found], ["qwen3vl_w4a8", "zimage_int8_convrot"])
+        self.assertEqual((found[0]["family"], found[0]["arch"], found[0]["bits"]), ("qwen_vlm", ["ctq_qwen_vlm"], 4.75))
+        self.assertEqual((found[1]["arch"], found[1]["bits"]), (["ctq_zimage", "ctq_zimage_refiner"], 8))
+
+    def test_a_recipe_replaces_format_and_layer_protection(self):
+        p, err = q.parse_quantize_request({"input_path": "m.safetensors", "recipe": "zimage_int8_convrot",
+                                           "format": "int4", "exclude_preset": "ctq_wan", "fallback": "int8",
+                                           "output_dtype": "fp16"}, strict=False)
+        self.assertIsNone(err)
+        self.assertEqual(p["format_key"], "recipe")
+        self.assertEqual(Path(p["output_path"]).name, "m_zimage_int8_convrot.safetensors")
+        cmd = q.build_ctq_command("ctq", p["input_path"], p["output_path"], p["format_key"], p["exclude_arg"],
+                                  p["extra_builtin_flag"], 256, 128, "", False, p["options"])
+        self.assertEqual(cmd[5:], ["--quant-preset", "zimage_int8_convrot", "--simple", "--comfy_quant",
+                                   "--save-quant-metadata"])
+        self.assertTrue(q.format_info("recipe", p["options"])["marker_fix"])
+        self.assertFalse(q.format_info("recipe", {"recipe": "qwen3vl_w4a8"})["marker_fix"])
+
+    def test_learned_recipe_drops_simple_and_bad_names_are_refused(self):
+        cmd = q.build_ctq_command("ctq", "i", "o", "recipe", None, None, 256, 128, "", False,
+                                  {"recipe": "qwen3vl_w4a8", "learned": True})
+        self.assertNotIn("--simple", cmd)
+        self.assertEqual(q.parse_quantize_request({"recipe": "x; del"}, strict=False)[1][1], 400)
+
+    def test_saved_presets_keep_the_recipe(self):
+        s, err = q.clean_preset_settings({"format": "int8_convrot", "recipe": "zimage_nvfp4", "oom_cpu": True})
+        self.assertIsNone(err)
+        self.assertEqual((s["recipe"], s["oom_cpu"]), ("zimage_nvfp4", True))
+        self.assertEqual(q.clean_preset_settings({"recipe": "a b"})[0]["recipe"], "")
+
+
+class NewIn15(unittest.TestCase):
+    def test_w4a8_command(self):
+        cmd = q.build_ctq_command("ctq", "i", "o", "w4a8", None, None, 256, 128, "", False)
+        self.assertEqual(cmd[5:7], ["--w4a8", "--simple"])
+
+    def test_cpu_fallback_only_for_learned_rounding_of_fp8_and_int8(self):
+        def cmd(fmt, **options):
+            with ctq_version("1.5.0"):
+                return q.build_ctq_command("ctq", "i", "o", fmt, None, None, 256, 128, "", False, dict(options, oom_cpu=True))
+        self.assertIn("--oom-cpu-fallback", cmd("int8_block"))
+        self.assertIn("--oom-cpu-fallback", cmd("fp8", learned=True))
+        self.assertIn("--oom-cpu-fallback", cmd("recipe", recipe="zimage_int8_convrot", learned=True))
+        self.assertNotIn("--oom-cpu-fallback", cmd("fp8"))                # --simple: nothing to fall back from
+        self.assertNotIn("--oom-cpu-fallback", cmd("int8_convrot"))
+        self.assertNotIn("--oom-cpu-fallback", cmd("w4a8", learned=True))
+
+    def test_an_old_ctq_does_not_get_the_new_things(self):
+        client = q.app.test_client()
+        with ctq_version("1.4.1"):
+            old = client.get("/api/config").get_json()
+            self.assertEqual(q.list_recipes(), [])
+        with ctq_version("1.5.0"):
+            new = client.get("/api/config").get_json()
+        for section, key in (("formats", "w4a8"), ("excludes", "ctq_seedvr2"), ("excludes", "ctq_pixeldit")):
+            self.assertNotIn(key, old[section])
+            self.assertIn(key, new[section])
+        self.assertEqual((old["ctq15"], new["ctq15"]), (False, True))
+
+    def test_new_architectures_are_detected(self):
+        with mock.patch.object(q, "_ctq_installed", return_value=True):   # ctq's rules, also where ctq is missing
+            rules = q.build_model_detection_registry()
+        for keys, preset in (
+                (["vid_in.proj.weight", "vid_out.proj.weight"], "ctq_seedvr2"),
+                (["to_timestep_embed.weight", "timestep_features.weight"], "ctq_minimax_music3"),
+                (["pixel_embedder.proj.weight", "pixel_blocks.0.mlp.fc1.weight"], "ctq_pixeldit")):
+            with mock.patch.object(q, "MODEL_DETECTION_REGISTRY", rules):
+                self.assertEqual(q.detect_model_type(keys), preset)
 
 
 class FreeSpace(unittest.TestCase):

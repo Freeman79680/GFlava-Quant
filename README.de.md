@@ -111,10 +111,10 @@ Details stehen hinter „Erweitert“ und „Mehr dazu“.
    Gruppengröße (Standard 256) laut `ctq`-Dokumentation eine **Potenz von 4**
    sein (4, 16, 64, 256, 1024). Bei `INT8 Block-Wise` gibt es ein Feld für
    die Block-Größe (Standard 128). Die anderen Formate (INT8 Tensor-Wise,
-   FP8, INT6 W6A8, NVFP4, MXFP8, INT4 W4A4) ruft das Tool laut ctq-eigener
+   FP8, INT6 W6A8, W4A8, NVFP4, MXFP8, INT4 W4A4) ruft das Tool laut ctq-eigener
    Dokumentation auf, sie sind aber nicht von uns gegen offizielle Dateien
    geprüft. Ergebnis in ComfyUI kontrollieren, bevor du dich darauf verlässt.
-   Bei FP8, INT6 und INT4 gibt es zusätzlich den Schalter „Gelernte Rundung“
+   Bei FP8, INT6, W4A8 und INT4 gibt es zusätzlich den Schalter „Gelernte Rundung“
    (lässt ctqs `--simple` weg: deutlich langsamer, bei wenigen Bit genauer).
    Unter „Erweitert“ stellst du den Datentyp der nicht quantisierten Gewichte
    (`--output-dtype`, bf16 oder fp16) und `--fallback` ein: Layer, die der
@@ -126,11 +126,18 @@ Details stehen hinter „Erweitert“ und „Mehr dazu“.
    `prodigy-plus-schedule-free` älter als 2.0 ist (ctqs gelernte Rundung,
    also INT8 Block-Wise, NVFP4 und MXFP8, stürzt damit ab) und aktualisiert
    es auf Knopfdruck.
+   Ab **ctq 1.5.0** kommen dazu: das Format W4A8, **fertige Rezepte**
+   (`--quant-preset`: auf eine Modellfamilie abgestimmte Mischformate samt
+   Layer-Schutz; angeboten werden nur die zum erkannten Modell passenden, alle
+   anderen erst über einen Haken mit Warnung, denn ctq prüft die Passung nicht)
+   und bei gelernter Rundung mit FP8/INT8 der Schalter, bei vollem
+   Grafikspeicher auf dem Prozessor weiterzurechnen. Mit einem älteren ctq
+   sind diese Angebote ausgeblendet.
 4. **Layer-Schutz** (Schritt 3): legt fest, welche empfindlichen Layer
    unquantisiert bleiben. Zur Auswahl stehen alle Presets aus
    `ctq --help-filters` deiner installierten Version plus vier eigene
    Regexes (Qwen-Image 2.1 Single-Stream, Flux.1, SDXL/Illustrious,
-   MOSS-Image), insgesamt 28. Der MOSS-Image-Regex ist aus den veröffentlichten
+   MOSS-Image), insgesamt 42 mit ctq 1.5.0. Der MOSS-Image-Regex ist aus den veröffentlichten
    Tensor-Namen abgeleitet und noch nicht mit echten Gewichten getestet. Dafür
    braucht es eine einzelne `.safetensors`-Datei (das `comfyui/export.py` des
    Projekts fasst die heruntergeladenen Teile zusammen). Bei den ctq-eigenen Presets zeigt der Hinweistext die
@@ -145,7 +152,8 @@ Details stehen hinter „Erweitert“ und „Mehr dazu“.
    MOSS-Image (Base und SFT), ctqs
    ältere Qwen-Dual-Stream-Variante, Z-Image (+ Refiner), Wan, HunyuanVideo,
    Krea2, Boogu, Ideogram4, Radiance, NeRF (groß/klein), Chroma/distilled
-   (groß/klein), MinimaxH3, LTXv2, Gemma4 und Qwen3-VL. Die Signaturen für
+   (groß/klein), MinimaxH3, LTXv2, Gemma4, Qwen3-VL sowie SeedVR2,
+   MiniMax-Music-3 und PixelDiT (diese drei noch nicht an echten Dateien geprüft). Die Signaturen für
    die ctq-eigenen Presets stammen direkt aus den `MODEL_FILTERS`-Konstanten
    deiner installierten `convert_to_quant`-Version. LENS bleibt bewusst ohne
    Erkennung, weil es sich zu viele Tensor-Namen mit ctqs Qwen-Dual-Stream
@@ -185,8 +193,8 @@ ComfyUI erwartet, damit das Ergebnis ohne die `unet unexpected`-Warnung lädt.
 ## Zurück nach bf16
 
 Der Bereich „Zurück nach bf16“ wandelt ein INT8-Modell (ConvRot oder einfaches
-INT8) von ctq oder ein INT6-Modell (W6A8: 6-Bit-Gewichte in Paketen mit
-Gruppen-Skalen) wieder in eine normale bf16-, fp16- oder fp32-Datei um, zum
+INT8) von ctq, ein INT6-Modell (W6A8) oder ein W4A8-Modell (6- bzw.
+4-Bit-Gewichte in Paketen mit Gruppen-Skalen) wieder in eine normale bf16-, fp16- oder fp32-Datei um, zum
 Beispiel um es mit anderen Modellen zu mergen. Du wählst das quantisierte Modell
 aus der Liste (oder fügst den vollständigen Pfad ein), prüfst Ausgabename und
 Datentyp und startest. Die Umwandlung läuft als Auftrag in derselben
@@ -218,11 +226,14 @@ Warteschlange (Log, Fortschritt und Abbrechen wie gewohnt).
   identisch mit der Rechenfunktion in `comfy_kitchen` (in fp32, ohne die
   Zwischenrundung auf bf16, die deren bf16-Weg macht). Der Verlust ist größer als
   bei INT8: etwa 2–3 % Abweichung vom Original.
+- **W4A8:** Wie INT6, zusätzlich mit der kleinen Wertetabelle (Codebook) jeder
+  Schicht. Auf demselben Rechengerät bit-identisch zur Entpack-Funktion in
+  `comfy_kitchen`. Der Verlust ist deutlich größer als bei INT6.
 - **Aufmerksamkeits-Hinweise:** Quantisierte ComfyUI-Modelle tragen manchmal pro
   Schicht einen winzigen Tensor `comfy_attention.config`. Das sind keine Gewichte,
   sie werden nicht übernommen (Merge-Werkzeuge würden über einen uint8-Tensor
   stolpern).
-- **Grenzen:** Andere Formate (INT4 W4A4, 4-Bit-W4A8, FP8, NVFP4, MXFP8, blockweises INT8)
+- **Grenzen:** Andere Formate (INT4 W4A4, FP8, NVFP4, MXFP8, blockweises INT8)
   werden vorerst mit einer klaren Meldung abgelehnt. Der Datentyp-Wechsel ändert
   nur die Ausgabe, nicht, was schon an Genauigkeit verloren ist.
 

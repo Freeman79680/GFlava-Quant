@@ -312,6 +312,70 @@ def build_w6a8_file(path, rows=16, cols=256, with_marker_tensors=False, extra=No
     return expected
 
 
+def build_w4a8_file(path, rows=16, cols=256, codebook=True, seed=5):
+    """A small W4A8 model (packed 4-bit codes, even column = low nibble). Returns the expected float32 weight."""
+    import random
+    rng = random.Random(seed)
+    group_size, convrot = 16, 256
+    codes = [[rng.randint(0, 15) for _ in range(cols)] for _ in range(rows)]
+    packed = bytes((row[2 * i] & 0xF) | ((row[2 * i + 1] & 0xF) << 4) for row in codes for i in range(cols // 2))
+    book = torch.tensor([v * 1.25 - 9.0 for v in range(16)], dtype=torch.float32)
+    rel = [[rng.choice([0.5, 1.0, 2.0, 4.0]) for _ in range(cols // group_size)] for _ in range(rows)]
+    channel_t = torch.tensor([rng.uniform(0.001, 0.01) for _ in range(rows)], dtype=torch.float32)
+    rot = torch.zeros(rows, cols)
+    for r in range(rows):
+        for c in range(cols):
+            value = float(book[codes[r][c]]) if codebook else codes[r][c] - 8
+            level = max(-127, min(127, round(value * rel[r][c // group_size])))
+            rot[r, c] = torch.tensor(float(level), dtype=torch.float32) * channel_t[r]
+    h = rb.hadamard(convrot, "cpu")
+    expected = (rot.reshape(rows, cols // convrot, convrot) @ h.T).reshape(rows, cols)
+    rel_t = torch.tensor(rel, dtype=torch.float32).to(torch.float8_e4m3fn)
+    tensors = {
+        "a.weight": ("I8", [rows, cols // 2], packed),
+        "a.weight_s_channel": ("F32", [rows], to_raw(channel_t)),
+        "a.weight_s_rel": ("F8_E4M3", list(rel_t.shape), to_raw(rel_t)),
+        "a.comfy_quant": marker(format="asym_w4a8_int8", group_size=group_size, convrot_groupsize=convrot),
+    }
+    if codebook:
+        tensors["a.weight_codebook"] = ("F32", [16], to_raw(book))
+    write_safetensors(path, tensors, {"format": "pt"})
+    return expected, book if codebook else None
+
+
+@unittest.skipUnless(HAVE_TORCH, "torch/numpy not installed")
+class RestoreFourBit(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.src = self.tmp / "model_w4a8.safetensors"
+        self.out = self.tmp / "restored.safetensors"
+
+    def test_decodes_with_and_without_codebook(self):
+        for codebook in (True, False):
+            expected, _ = build_w4a8_file(self.src, codebook=codebook)
+            stats = rb.restore(str(self.src), str(self.out), "bf16", "cpu", True, log=lambda m: None)
+            self.assertEqual((stats["layers"], stats["mismatches"]), (1, 0))
+            tensors, _ = read_back(self.out)
+            self.assertEqual(list(tensors), ["a.weight"])                  # scales and codebook are gone
+            self.assertEqual(tensors["a.weight"][2], to_raw(expected.to(torch.bfloat16)))
+            self.out.unlink()
+
+    def test_same_result_as_comfyui_reference_if_available(self):
+        try:
+            from comfy_kitchen.backends.eager import w4a8_int8 as ref
+        except ImportError:
+            self.skipTest("comfy_kitchen not installed")
+        _, book = build_w4a8_file(self.src)
+        tensors, _ = read_back(self.src)
+        q = torch.frombuffer(bytearray(tensors["a.weight"][2]), dtype=torch.int8).reshape(16, 128)
+        rel = torch.frombuffer(bytearray(tensors["a.weight_s_rel"][2]), dtype=torch.float8_e4m3fn).reshape(16, 16)
+        channel = torch.frombuffer(bytearray(tensors["a.weight_s_channel"][2]), dtype=torch.float32)
+        reference = ref.dequantize_w4a8_int8_weight(q, rel, channel, book, None, 16, 256, torch.float32)
+        ours, _ = rb.dequantize_w4a8(q, rel, channel, book, rb.scan(str(self.src))["layers"]["a"], "cpu")
+        self.assertTrue(torch.equal(ours, reference))
+
+
 @unittest.skipUnless(HAVE_TORCH, "torch/numpy not installed")
 class RestoreSixBit(unittest.TestCase):
     def setUp(self):
@@ -374,8 +438,8 @@ class RestoreSixBit(unittest.TestCase):
         dtype, shape, raw = tensors["layers.0.proj.qkv.weight"]
         tensors["layers.0.proj.qkv.weight"] = (dtype, [16, 128], raw[: 16 * 128])         # K/2 bytes per row = 4-bit storage
         write_safetensors(self.src, tensors, meta)
-        info = rb.scan(str(self.src))
-        self.assertEqual(info["unsupported"], {"4-Bit-Gewichte (W4A8)": 1})
+        info = rb.scan(str(self.src))                       # a W6A8 description on 4-bit data: a broken file
+        self.assertIn("passt nicht zu 256 Werten bei 6 Bit", " ".join(info["problems"]))
         with self.assertRaises(rb.RestoreError):
             rb.restore(str(self.src), str(self.out), "bf16", "cpu", True, log=lambda m: None)
 
@@ -441,6 +505,7 @@ class Naming(unittest.TestCase):
         # ctq's own name for W6A8 files, and the way people name them by hand
         self.assertEqual(Path(s("/m/model_w6a8.safetensors")).name, "model_bf16.safetensors")
         self.assertEqual(Path(s("/m/Realism V2.0 INT6-W6A8 C92.safetensors")).name, "Realism V2.0 bf16 C92.safetensors")
+        self.assertEqual(Path(s("/m/model_w4a8.safetensors")).name, "model_bf16.safetensors")
 
 
 @unittest.skipUnless(HAVE_TORCH, "torch/numpy not installed")

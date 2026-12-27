@@ -394,3 +394,7 @@ details.panel[open] > summary { margin-bottom: 8px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }
+
+/* A ctq recipe brings its own formats and layer protection: the manual choices step back. */
+body.recipe-on #formatGrid, body.recipe-on #stepExclude .chip-group { opacity: .5; }
+#recipeRow { margin-bottom: 14px; }

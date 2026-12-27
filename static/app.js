@@ -10,7 +10,9 @@ let CTQ_FOUND = false, CTQ_PATH = null;
 let PRESETS = [];
 
 // Current selection. File paths live in the input fields, not here.
-const S = { format: 'int8_convrot', exclude: 'qwen21_custom' };
+const S = { format: 'int8_convrot', exclude: 'qwen21_custom', recipe: '' };   // a recipe replaces format + protection
+let RECIPES = [];              // ctq's quantization presets (/api/recipes)
+let CTQ15 = false;             // installed ctq is 1.5.0 or newer
 let selectedModel = null;      // entry from the model list (or null for a manually typed path)
 let MODEL_INFO = null;         // result of /api/detect_model for the current file
 let DETECTED_KEY = null;       // detected layer protection (or null)
@@ -310,17 +312,27 @@ function renderCtqStatus() {
    Format (step 2) and size estimate
    ===================================================================== */
 // Fixed order of the cards (Flask returns JSON keys sorted alphabetically).
-const FORMAT_ORDER = ['int8_convrot', 'int8_tensorwise', 'int8_block', 'fp8', 'w6a8', 'nvfp4', 'mxfp8', 'int4'];
+const FORMAT_ORDER = ['int8_convrot', 'int8_tensorwise', 'int8_block', 'fp8', 'w6a8', 'w4a8', 'nvfp4', 'mxfp8', 'int4'];
 // Effective bits per weight including the scale overhead (from the server, which uses the same table for its
 // free-space check). Only an approximation: the size estimate is derived from it.
-const bitsOf = (key) => (FORMATS[key] && FORMATS[key].bits) || 8;
+const recipeByName = (name) => RECIPES.find((r) => r.name === name);
+const recipeFits = (r) => !!(r && DETECTED_KEY && r.arch.includes(DETECTED_KEY));
+// What will be made: the format card, or 'recipe:<name>' (the same form the job list uses).
+const currentKey = () => (S.recipe ? 'recipe:' + S.recipe : S.format);
+const bitsOf = (key) => {
+  const found = key.startsWith('recipe:') ? recipeByName(key.slice(7)) : FORMATS[key];
+  return (found && found.bits) || 8;
+};
 const pctOf = (key) => Math.round(bitsOf(key) / 16 * 100);
 
 function fmtText(key) {
   const f = (I18N[LANG] || I18N.de).fmt || {}, fd = I18N.de.fmt[key] || {};
   return Object.assign({}, fd, f[key] || {});
 }
-function fmtName(key) { const x = fmtText(key); return x.name || (FORMATS[key] ? formatLabelFor(FORMATS[key]) : key); }
+function fmtName(key) {
+  if (key && key.startsWith('recipe:')) return t('recipeName', key.slice(7));
+  const x = fmtText(key); return x.name || (FORMATS[key] ? formatLabelFor(FORMATS[key]) : key);
+}
 
 function renderFormatCards() {
   const grid = $('formatGrid');
@@ -328,7 +340,7 @@ function renderFormatCards() {
   grid.innerHTML = keys.map((key) => {
     const x = fmtText(key), f = FORMATS[key], on = Math.round(bitsOf(key));
     const cells = Array.from({ length: 16 }, (_, i) => `<i class="${i < on ? 'on' : ''}"></i>`).join('');
-    return `<button type="button" class="format-card" data-format="${escapeHtml(key)}" aria-pressed="${S.format === key}">
+    return `<button type="button" class="format-card" data-format="${escapeHtml(key)}" aria-pressed="${!S.recipe && S.format === key}">
       <div class="fc-top"><span class="fc-name">${escapeHtml(x.name || key)}</span><span class="fc-size">${escapeHtml(t('sizeApprox', pctOf(key) + ' %'))}</span></div>
       <div class="fc-bits" aria-hidden="true">${cells}</div>
       <p class="fc-desc">${escapeHtml(x.desc || '')}</p>
@@ -347,11 +359,52 @@ function renderGroupsizeSeg() {
 function renderFormatDetail() {
   const key = S.format, f = FORMATS[key];
   if (!f) return;
+  document.body.classList.toggle('recipe-on', !!S.recipe);      // format cards and layer chips step back
+  $('outputDtype').disabled = $('fallbackType').disabled = !!S.recipe;
+  updateOomRow();
+  if (S.recipe) {
+    $('formatHint').textContent = t('recipeActiveDetail');
+    $('groupsizeRow').hidden = $('blockSizeRow').hidden = true;
+    $('learnedRow').hidden = false;
+    return;
+  }
   const badge = f.verified ? `<span class="badge ok">${t('badgeVerified')}</span>` : `<span class="badge warn">${t('badgeExperimental')}</span>`;
   $('formatHint').innerHTML = badge + ' ' + (f.verified ? t('formatVerifiedText') : t('formatUnverifiedText'));
   $('groupsizeRow').hidden = key !== 'int8_convrot';
   $('blockSizeRow').hidden = key !== 'int8_block';
   $('learnedRow').hidden = !f.learned_ok;
+}
+
+// ctq's CPU fallback on a full graphics card only exists for learned rounding of FP8 and INT8.
+function updateOomRow() {
+  const learned = $('learnedMode').checked;
+  const applies = S.recipe ? learned && /int8|fp8/.test(S.recipe) : S.format === 'int8_block' || (S.format === 'fp8' && learned);
+  $('oomRow').hidden = !(CTQ15 && applies);
+}
+
+/* ctq's recipes: only the ones of the detected architecture are offered (ctq itself does not check this). */
+function renderRecipes() {
+  $('recipeRow').hidden = !RECIPES.length && !S.recipe;
+  const all = $('recipeAll').checked;
+  const names = RECIPES.filter((r) => all || recipeFits(r)).map((r) => r.name);
+  if (S.recipe && !names.includes(S.recipe)) names.push(S.recipe);
+  const sel = $('recipeSelect');
+  sel.innerHTML = `<option value="">${escapeHtml(t('recipeNone'))}</option>` +
+    names.map((n) => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('');
+  sel.value = S.recipe;
+  const info = $('recipeInfo'), r = recipeByName(S.recipe);
+  info.className = 'hint';
+  if (S.recipe && !recipeFits(r)) { info.className = 'hint restore-info bad'; info.textContent = t('recipeMismatch') + (r ? ' ' + r.description : ''); }
+  else if (S.recipe) info.textContent = r.description;
+  else info.textContent = names.length ? t('recipeAvailable', names.length) : t('recipeNoneForModel');
+}
+function refreshSelection() {
+  renderRecipes(); renderFormatCards(); renderFormatDetail(); renderChips(); updateExcludeHint(); onSettingsChanged();
+}
+function setRecipe(name) { S.recipe = name; START_ERROR = ''; refreshSelection(); }
+async function loadRecipes() {
+  try { const { data } = await api('/api/recipes'); RECIPES = data.recipes || []; } catch (e) { RECIPES = []; }
+  renderRecipes(); updateShrink();
 }
 
 function renderGlossary() {
@@ -361,6 +414,7 @@ function renderGlossary() {
 function setFormat(key) {
   if (!FORMATS[key]) return;
   S.format = key; START_ERROR = '';
+  if (S.recipe) { S.recipe = ''; refreshSelection(); return; }
   $('formatGrid').querySelectorAll('[data-format]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.format === key));
   renderFormatDetail();
   onSettingsChanged();
@@ -368,7 +422,7 @@ function setFormat(key) {
 
 // Bit grid and size estimate in the hero.
 function updateShrink() {
-  const key = S.format, bits = bitsOf(key);
+  const key = currentKey(), bits = bitsOf(key);
   const src = $('srcCells'), tgt = $('tgtCells');
   if (!src.children.length) {
     src.innerHTML = Array.from({ length: 16 }, () => '<i class="cell"></i>').join('');
@@ -400,7 +454,7 @@ function recommendTarget() { return { format: 'int8_convrot', exclude: DETECTED_
 function recommendIsActive() {
   if (!hasModel()) return false;
   const r = recommendTarget();
-  return S.format === r.format && (!r.exclude || S.exclude === r.exclude);
+  return !S.recipe && S.format === r.format && (!r.exclude || S.exclude === r.exclude);
 }
 function updateRecommend() {
   const btn = $('recommendBtn'), note = $('recommendNote');
@@ -416,25 +470,25 @@ function updateRecommend() {
 function applyRecommended() {
   if (!hasModel()) return;
   const r = recommendTarget();
-  S.format = r.format; START_ERROR = '';
+  S.format = r.format; S.recipe = ''; START_ERROR = '';
   if (r.exclude) S.exclude = r.exclude;
-  renderFormatCards(); renderFormatDetail(); renderChips(); updateExcludeHint();
-  onSettingsChanged();
+  refreshSelection();
 }
 
 /* =====================================================================
    Layer protection (step 3)
    ===================================================================== */
 const CHIP_GROUPS = [
-  ['groupImage', ['qwen21_custom', 'flux1_custom', 'sdxl_custom', 'moss_image_custom', 'ctq_qwen', 'ctq_zimage', 'ctq_zimage_refiner', 'ctq_boogu', 'ctq_anima', 'ctq_lens', 'ctq_flux2', 'ctq_distillation_large', 'ctq_distillation_small', 'ctq_nerf_large', 'ctq_nerf_small', 'ctq_radiance', 'ctq_krea2', 'ctq_ideogram4']],
-  ['groupVideo', ['ctq_wan', 'ctq_hunyuan', 'ctq_minimaxh3', 'ctq_ltxv2']],
-  ['groupText', ['ctq_gemma4', 'ctq_qwen_vlm', 'ctq_t5xxl', 'ctq_mistral', 'ctq_visual', 'ctq_generic_text']],
+  ['groupImage', ['qwen21_custom', 'flux1_custom', 'sdxl_custom', 'moss_image_custom', 'ctq_qwen', 'ctq_zimage', 'ctq_zimage_refiner', 'ctq_boogu', 'ctq_anima', 'ctq_lens', 'ctq_flux2', 'ctq_distillation_large', 'ctq_distillation_small', 'ctq_nerf_large', 'ctq_nerf_small', 'ctq_radiance', 'ctq_krea2', 'ctq_ideogram4', 'ctq_hidream_o1', 'ctq_fibo2', 'ctq_pan2', 'ctq_pixeldit', 'ctq_mage_flow', 'ctq_ming_image']],
+  ['groupVideo', ['ctq_wan', 'ctq_hunyuan', 'ctq_minimaxh3', 'ctq_ltxv2', 'ctq_seedvr2']],
+  ['groupAudio3d', ['ctq_minimax_music3', 'ctq_direct3d', 'ctq_trellis2']],
+  ['groupText', ['ctq_gemma4', 'ctq_qwen_vlm', 'ctq_t5xxl', 'ctq_umt5', 'ctq_mistral', 'ctq_wevisone_vl', 'ctq_visual', 'ctq_visual_tower', 'ctq_text_embed_head', 'ctq_generic_text']],
 ];
 const CHIP_LABEL_DE = { ctq_nerf_large: 'NeRF (groß)', ctq_distillation_large: 'Chroma (groß)' };
 const MODEL_TYPE_CLASS = {
   ctq_anima: 'type-anima', ctq_flux2: 'type-flux2', flux1_custom: 'type-flux1', sdxl_custom: 'type-sdxl',
   qwen21_custom: 'type-qwen', ctq_qwen: 'type-qwen', ctq_zimage: 'type-zimage', ctq_zimage_refiner: 'type-zimage',
-  ctq_wan: 'type-video', ctq_hunyuan: 'type-video', ctq_minimaxh3: 'type-video', ctq_ltxv2: 'type-video',
+  ctq_seedvr2: 'type-video', ctq_wan: 'type-video', ctq_hunyuan: 'type-video', ctq_minimaxh3: 'type-video', ctq_ltxv2: 'type-video',
 };
 function chipLabel(key) {
   const v = EXCLUDES[key]; if (!v) return key;
@@ -446,18 +500,19 @@ function chipLabel(key) {
 function chipHTML(key) {
   const v = EXCLUDES[key]; if (!v) return '';
   const tip = key === 'none' || key === 'custom' ? '' : formatLabelFor(v);
-  return `<button type="button" class="chip" data-excl="${escapeHtml(key)}" title="${escapeHtml(tip)}" aria-pressed="${S.exclude === key}">${escapeHtml(chipLabel(key))}</button>`;
+  return `<button type="button" class="chip" data-excl="${escapeHtml(key)}" title="${escapeHtml(tip)}" aria-pressed="${!S.recipe && S.exclude === key}">${escapeHtml(chipLabel(key))}</button>`;
 }
 function renderChips() {
-  $('chipGroups').innerHTML = CHIP_GROUPS.map(([titleKey, keys]) =>
+  $('chipGroups').innerHTML = CHIP_GROUPS.filter(([, keys]) => keys.some((k) => EXCLUDES[k])).map(([titleKey, keys]) =>
     `<div class="chip-group"><div class="chip-group-title">${escapeHtml(t(titleKey))}</div><div class="chips">${keys.map(chipHTML).join('')}</div></div>`).join('');
   $('chipsOther').innerHTML = ['none', 'custom'].map(chipHTML).join('');
   document.querySelectorAll('[data-excl]').forEach((btn) => btn.addEventListener('click', () => setExclude(btn.dataset.excl)));
-  $('customRegexRow').hidden = S.exclude !== 'custom';
+  $('customRegexRow').hidden = !!S.recipe || S.exclude !== 'custom';
 }
 function setExclude(key) {
   if (!EXCLUDES[key]) return;
   S.exclude = key; START_ERROR = '';
+  if (S.recipe) { S.recipe = ''; refreshSelection(); return; }
   document.querySelectorAll('[data-excl]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.excl === key));
   $('customRegexRow').hidden = key !== 'custom';
   updateExcludeHint(); onSettingsChanged();
@@ -475,6 +530,7 @@ function updateExcludeBanner() {
 function updateExcludeHint() {
   updateExcludeBanner();
   const preset = EXCLUDES[S.exclude], hint = $('excludeHint');
+  if (S.recipe) { hint.textContent = t('excludeByRecipe'); $('advancedPresetHint').hidden = true; return; }
   if (!preset) { hint.textContent = ''; updateAdvancedHint(); return; }
   if (preset.kind === 'regex') {
     const badge = preset.verified ? `<span class="badge ok">${t('badgeVerified')}</span>` : `<span class="badge warn">${t('badgeCommunityUnverified')}</span>`;
@@ -623,7 +679,7 @@ function autoOutputPath() {
   const p = inputPathValue(); if (!p) return '';
   const i = Math.max(p.lastIndexOf('\\'), p.lastIndexOf('/')), dot = p.lastIndexOf('.');
   const base = dot > i ? p.slice(0, dot) : p, ext = dot > i ? p.slice(dot) : '';
-  return base + '_' + S.format + ext;
+  return base + '_' + (S.recipe || S.format) + ext;
 }
 function updateModelPreview() {
   const el = $('modelPathPreview'), path = inputPathValue();
@@ -644,7 +700,7 @@ function setDetectState(state, key) {
     pill.className = 'pill ' + (MODEL_TYPE_CLASS[key] || 'type-other');
     pill.innerHTML = '<span class="dot"></span><span>' + escapeHtml(t('typeDetected', chipLabel(key))) + '</span>'; pill.hidden = false;
   } else pill.hidden = true;
-  updateExcludeBanner(); updateRecommend();
+  updateExcludeBanner(); renderRecipes(); updateRecommend();
 }
 
 // Reads the header of the selected file (architecture + sizes) and sets the matching layer protection.
@@ -660,6 +716,8 @@ async function detectModel(path) {
       setDetectState('found', data.preset_key);
       S.exclude = data.preset_key; renderChips(); updateExcludeHint();
     } else setDetectState('unknown');
+    // A recipe stays only if it belongs to the newly selected model: ctq would not notice a wrong one.
+    if (S.recipe && !recipeFits(recipeByName(S.recipe))) { toast(t('recipeCleared', S.recipe), 6000); S.recipe = ''; refreshSelection(); }
     updateShrink(); onSettingsChanged();
   } catch (e) { if (seq === modelDetectSeq) { setDetectState('none'); updateShrink(); } }
 }
@@ -693,6 +751,7 @@ function getSettingsSnapshot() {
     convrot_groupsize: Number($('convrotGroupsizeVal').value) || 256, block_size: Number($('blockSize').value) || 128,
     custom_regex: $('customRegex').value, extra_args: $('extraArgs').value,
     learned: $('learnedMode').checked, output_dtype: $('outputDtype').value, fallback: $('fallbackType').value,
+    recipe: S.recipe, oom_cpu: $('oomCpu').checked,
   };
 }
 function applySettingsSnapshot(s) {
@@ -706,12 +765,13 @@ function applySettingsSnapshot(s) {
   $('learnedMode').checked = !!s.learned;
   $('outputDtype').value = s.output_dtype || 'bf16';
   $('fallbackType').value = s.fallback || '';
+  S.recipe = s.recipe || ''; $('oomCpu').checked = !!s.oom_cpu;
   START_ERROR = '';
-  renderFormatCards(); renderFormatDetail(); renderGroupsizeSeg(); renderChips(); updateExcludeHint(); onSettingsChanged();
+  renderRecipes(); renderFormatCards(); renderFormatDetail(); renderGroupsizeSeg(); renderChips(); updateExcludeHint(); onSettingsChanged();
 }
 // Older saved presets have no learned/output_dtype/fallback: they count as the defaults.
-const SNAPSHOT_DEFAULTS = { learned: false, output_dtype: 'bf16', fallback: '' };
-const sameSnapshot = (a, b) => ['format', 'exclude_preset', 'low_memory_mode', 'convrot_groupsize', 'block_size', 'custom_regex', 'extra_args', 'learned', 'output_dtype', 'fallback']
+const SNAPSHOT_DEFAULTS = { learned: false, output_dtype: 'bf16', fallback: '', recipe: '', oom_cpu: false };
+const sameSnapshot = (a, b) => ['format', 'exclude_preset', 'low_memory_mode', 'convrot_groupsize', 'block_size', 'custom_regex', 'extra_args', 'learned', 'output_dtype', 'fallback', 'recipe', 'oom_cpu']
   .every((k) => String(a[k] ?? SNAPSHOT_DEFAULTS[k] ?? '') === String(b[k] ?? SNAPSHOT_DEFAULTS[k] ?? ''));
 
 function presetMsg(text, ok) {
@@ -774,6 +834,7 @@ function shellQuote(x) {
     custom_regex: s.custom_regex, convrot_groupsize: s.convrot_groupsize, block_size: s.block_size,
     low_memory_mode: s.low_memory_mode, extra_args: s.extra_args,
     learned: s.learned, output_dtype: s.output_dtype, fallback: s.fallback,
+    recipe: s.recipe, oom_cpu: s.oom_cpu,
   };
 }
 function schedulePreview() {
@@ -851,6 +912,10 @@ async function loadConfig() {
   CTQ_FOUND = !!cfg.ctq_found; CTQ_PATH = cfg.ctq_path;
   if (!FORMATS[S.format]) S.format = Object.keys(FORMATS)[0];
   if (!EXCLUDES[S.exclude]) S.exclude = 'none';
+  CTQ15 = !!cfg.ctq15;
+  $('fallbackW4a8').hidden = !CTQ15;
+  if (!CTQ15 && $('fallbackType').value === 'w4a8') $('fallbackType').value = '';
+  loadRecipes();               // not awaited: asking ctq takes a few seconds
   renderCtqStatus(); renderFormatCards(); renderFormatDetail(); renderGroupsizeSeg(); renderChips(); updateExcludeHint(); updateShrink(); updateActionBar();
 }
 /* =====================================================================
@@ -920,7 +985,7 @@ function updateActionBar() {
   if (START_ERROR) summary.innerHTML = '<span class="errline">' + escapeHtml(START_ERROR) + '</span>';
   else if (!path) summary.textContent = t('chooseModelFirst');
   else if (!CTQ_FOUND) summary.innerHTML = '<span class="warnline">' + escapeHtml(t('ctqMissingAction')) + '</span>';
-  else summary.innerHTML = '<b>' + escapeHtml(path.split(/[\\/]/).pop()) + '</b> &rarr; ' + escapeHtml(fmtName(S.format));
+  else summary.innerHTML = '<b>' + escapeHtml(path.split(/[\\/]/).pop()) + '</b> &rarr; ' + escapeHtml(fmtName(currentKey()));
   const run = $('runBtn');
   run.textContent = QUEUE_ACTIVE ? t('runBtnQueue') : t('runBtn');
   run.disabled = !path || !CTQ_FOUND || STARTING;
@@ -1157,12 +1222,12 @@ function bindRestoreEvents() {
    Shared update, language, start
    ===================================================================== */
 function onSettingsChanged() {
-  updateModelPreview(); updateShrink(); renderPresets(); updateActionBar(); schedulePreview();
+  updateOomRow(); updateModelPreview(); updateShrink(); renderPresets(); updateActionBar(); schedulePreview();
 }
 
 function applyLanguage() {
   applyStaticI18n(); renderCtqStatus(); updateMinimalButton();
-  renderFormatCards(); renderFormatDetail(); renderGlossary(); renderChips(); updateExcludeHint();
+  renderRecipes(); renderFormatCards(); renderFormatDetail(); renderGlossary(); renderChips(); updateExcludeHint();
   showManualPath(!$('manualPathRow').hidden); showOutputRow(!$('outputPathRow').hidden);
   $('modelSelectHint').textContent = MODELS.length ? t('modelsFoundTemplate', MODELS.length, MODEL_ROOTS_COUNT) : t('modelsNoneFound');
   if (DETECT_STATE === 'found') setDetectState('found', DETECTED_KEY);
@@ -1200,11 +1265,13 @@ function bindEvents() {
   $('inputPath').addEventListener('input', onManualPathInput);
   $('outputPath').addEventListener('input', () => { START_ERROR = ''; updateModelPreview(); onSettingsChanged(); });
   $('recommendBtn').addEventListener('click', applyRecommended);
+  $('recipeSelect').addEventListener('change', () => setRecipe($('recipeSelect').value));
+  $('recipeAll').addEventListener('change', renderRecipes);
 
   modelCombo.bind();
 
   ['blockSize', 'customRegex', 'extraArgs'].forEach((id) => $(id).addEventListener('input', () => { START_ERROR = ''; onSettingsChanged(); }));
-  ['lowMemoryMode', 'learnedMode', 'outputDtype', 'fallbackType'].forEach((id) => $(id).addEventListener('change', () => { START_ERROR = ''; onSettingsChanged(); }));
+  ['lowMemoryMode', 'learnedMode', 'oomCpu', 'outputDtype', 'fallbackType'].forEach((id) => $(id).addEventListener('change', () => { START_ERROR = ''; onSettingsChanged(); }));
 
   $('presetSaveToggle').addEventListener('click', () => toggleSaveRow(true));
   $('presetSaveCancel').addEventListener('click', () => toggleSaveRow(false));

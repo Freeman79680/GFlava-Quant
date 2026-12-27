@@ -193,6 +193,15 @@
     <div class="step-head"><span class="step-num" aria-hidden="true">2</span><h2 id="stepFormatTitle" data-i18n="stepFormatTitle"></h2></div>
     <p class="hint intro" data-i18n="formatIntro"></p>
     <div class="format-grid" id="formatGrid" role="group" aria-labelledby="stepFormatTitle"></div>
+    <div class="panel format-detail" id="recipeRow" hidden>
+      <div class="field">
+        <label for="recipeSelect" data-i18n="recipeLabel"></label>
+        <select id="recipeSelect"></select>
+        <label class="check-toggle"><input type="checkbox" id="recipeAll"><span data-i18n="recipeAllLabel"></span></label>
+        <div class="hint" id="recipeInfo" role="status"></div>
+        <details class="more"><summary data-i18n="moreLabel"></summary><div class="hint" data-i18n="recipeHint"></div></details>
+      </div>
+    </div>
     <div class="panel format-detail" id="formatDetail">
       <div class="hint" id="formatHint"></div>
       <div class="field" id="groupsizeRow">
@@ -209,6 +218,10 @@
       <div class="field" id="learnedRow" hidden>
         <label class="check-toggle"><input type="checkbox" id="learnedMode"><span data-i18n="learnedLabel"></span></label>
         <details class="more"><summary data-i18n="moreLabel"></summary><div class="hint" data-i18n="learnedHint"></div></details>
+      </div>
+      <div class="field" id="oomRow" hidden>
+        <label class="check-toggle"><input type="checkbox" id="oomCpu"><span data-i18n="oomLabel"></span></label>
+        <details class="more"><summary data-i18n="moreLabel"></summary><div class="hint" data-i18n="oomHint"></div></details>
       </div>
     </div>
     <details class="explain glossary">
@@ -285,6 +298,7 @@
           <option value="int8">INT8</option>
           <option value="fp8">FP8</option>
           <option value="w6a8">INT6 W6A8</option>
+            <option value="w4a8" id="fallbackW4a8">W4A8</option>
           <option value="int4">INT4 W4A4</option>
           <option value="nvfp4">NVFP4</option>
           <option value="mxfp8">MXFP8</option>

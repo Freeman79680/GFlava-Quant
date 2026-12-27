@@ -68,13 +68,13 @@ machine.
   derived from the published tensor names and not yet tested with real
   weights; its quantized file has to be made from a single `.safetensors`
   (the project's `comfyui/export.py` merges the downloaded shards). Available
-  both as quick-select chips and in the dropdown — 28 presets in total.
-- **Eight quantization formats**: INT8 ConvRot, INT8 Tensor-wise, INT8
-  Block-wise, FP8, INT6 W6A8, NVFP4, MXFP8 and INT4 W4A4, with
+  both as quick-select chips and in the dropdown — 42 presets in total with ctq 1.5.0.
+- **Nine quantization formats**: INT8 ConvRot, INT8 Tensor-wise, INT8
+  Block-wise, FP8, INT6 W6A8, W4A8, NVFP4, MXFP8 and INT4 W4A4, with
   format-specific fields (ConvRot group size, block size) and inline
   documentation sourced from ctq's own `--help` output. INT6 W6A8 and INT4
   are not verified by us in ComfyUI images yet (ComfyUI reads both natively).
-  For FP8, INT6 and INT4 there is an optional **learned rounding** switch
+  For FP8, INT6, W4A8 and INT4 there is an optional **learned rounding** switch
   (drops ctq's `--simple`: much slower, more accurate at low bit widths).
 - **Advanced ctq options**: the data type of the unquantized weights
   (`--output-dtype`, bf16 or fp16) and `--fallback`, which quantizes the
@@ -97,8 +97,8 @@ machine.
   available RAM (ctq's own recommendation); the measured values and
   decision are logged for every run.
 - **Back to bf16.** The "Back to bf16" section turns an INT8 (ConvRot or
-  plain INT8) model made by ctq, or an INT6 "W6A8" model (6-bit packed
-  weights with group scales), into a normal bf16, fp16 or fp32 file again,
+  plain INT8) model made by ctq, an INT6 "W6A8" model or a W4A8 model (6-
+  or 4-bit packed weights with group scales), into a normal bf16, fp16 or fp32 file again,
   for example to merge it with other models. It runs as a job in the same
   queue (log, progress and cancel work as usual) and uses the same formula
   ComfyUI uses to unpack such files, in fp32 without TF32. On the CPU the
@@ -113,8 +113,8 @@ machine.
   (`comfy_attention.config`) that quantized ComfyUI models carry are dropped,
   because they are no weights and would trip up merge tools. The rounding of
   the quantization cannot be undone: about 0.9 % deviation from the original
-  weights for INT8, about 2–3 % for INT6. Other quantization formats (INT4
-  W4A4, 4-bit W4A8, FP8, NVFP4, MXFP8, block-wise INT8) are refused with a
+  weights for INT8, about 2–3 % for INT6, clearly more for W4A8. Other quantization formats (INT4
+  W4A4, FP8, NVFP4, MXFP8, block-wise INT8) are refused with a
   clear message for now.
 - **Persistent, per-job logs.** Every run's full command and output is
   saved to `logs/` and stays there across server restarts, browsable from
@@ -205,6 +205,12 @@ python.exe quant_server.py
    format we've personally verified end-to-end in ComfyUI; the others are
    implemented per ctq's own documentation but not independently verified
    by us — check the result in ComfyUI before relying on it.
+   With **ctq 1.5.0** or newer there are also the **W4A8** format (4-bit weights,
+   about 30 % of the size, can be turned back to bf16), ctq's **ready-made recipes**
+   (`--quant-preset`; only those matching the detected model are offered, the rest
+   behind a checkbox with a warning, because ctq does not check the match), new
+   layer filters, and for learned FP8/INT8 rounding a switch to continue on the CPU
+   when the graphics memory is full. With an older ctq these are hidden.
 3. **Check the layer-exclusion preset** — auto-selected if detected,
    otherwise pick from the chips or dropdown. Hover/read the hint text for
    ctq's own description of what each preset keeps at full precision.
